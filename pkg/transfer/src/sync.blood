@@ -437,6 +437,7 @@ pub fn run_incremental_backup(
         let step_res: Result<Option<(u64, str)>, TransferError> = try {
             .Ok(download_to_exact_path(mut sess, obj, final_path, cancel) { got, tot =>
                 progress.with_mutex { mut p =>
+                    p.moved_bytes += got - p.file_bytes
                     p.file_bytes = got
                     p.file_total = tot
                     p.total_bytes = base_bytes + got

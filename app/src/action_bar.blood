@@ -41,9 +41,8 @@ priv fn draw_next_step(s: AppState, p: Palette, surface: ui.Color, docked: bool,
         let at = std.num.min<u64>(g.file_index + 1u64, g.total_files)
         bar_text(mut v, "${verb} ${at} of ${g.total_files}", last_path_part(g.current_file), p)
         if roomy { draw_throughput(mut v, "trace", s.speed_samples.view_of(), 120.0, 28.0, p) }
-        let left = g.grand_total - std.num.min<u64>(g.grand_total, g.total_bytes)
         let rate = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right) }, color: .Some(p.text2) })
-        v.text_box("rate", if g.speed_bps == 0u64 { "" } else { "${transfer.format_speed(g.speed_bps)}, ${eta_words(left, g.speed_bps)}" }, .Fixed { pt: 164.0 }, .Fixed { pt: 16.0 }, rate)
+        v.text_box("rate", if s.pace.left_s == 0u64 { speed_words(s) } else { "${speed_words(s)}, ${transfer.format_eta(s.pace.left_s)}" }, .Fixed { pt: 184.0 }, .Fixed { pt: 16.0 }, rate)
         v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
         push_button(mut v, "stop", "Stop", "", [], .Quiet, p, surface, .CancelTransfer)
         return
@@ -116,9 +115,8 @@ priv fn draw_receipt_line(s: AppState, r: transfer.TransferReceipt, p: Palette, 
     icon_button(mut v, "close", "Dismiss", "xmark", false, p, surface, .DismissReceipt)
 }
 
-/// "about 22 s", "under a second".
-pub fn eta_words(bytes: u64, bps: u64) -> str {
-    let raw = transfer.format_eta(bytes, bps)
-    if raw == "< 1 s" { return "under a second" }
-    raw.replace("~", "about ")
+/// The speed, or why there is none.
+priv fn speed_words(s: AppState) -> str {
+    if s.pace.bps > 0u64 { return transfer.format_speed(s.pace.bps) }
+    if s.pace.stalled() { "Waiting for the phone…" } else { "Starting…" }
 }

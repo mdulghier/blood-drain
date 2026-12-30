@@ -58,9 +58,12 @@ test "Return walks a Drain from the bar to the receipt, and Escape backs out of 
     press(mut scene, mut s, .Escape, ui.Mods {})
     assert s.modal == .None && !s.progress.active
 
+    // Left over from an earlier transfer.
+    s.pace = transfer.Pace { bps: 40000000u64, left_s: 300u64 }
     press(mut scene, mut s, .Char { ch: 'd' }, ui.Mods { cmd: true })
     press(mut scene, mut s, .Enter, ui.Mods {})
     assert s.progress.active && s.progress.total_files == s.drain_plan.total_new()
+    assert s.pace == transfer.Pace {}
     // The same sheet carries on as the progress view.
     assert s.modal == .DrainReview
 

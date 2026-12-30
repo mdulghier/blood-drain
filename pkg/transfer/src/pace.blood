@@ -1,0 +1,74 @@
+/// How fast a transfer runs and how long it still takes, calm enough to read.
+namespace transfer
+
+/// Seconds after which a sample has faded to a third. Gaps between small files even out.
+priv const MEMORY: f64 = 30.0
+/// Seconds to watch before naming a speed, and before naming a time.
+priv const FIRST_SPEED: f64 = 1.0
+priv const FIRST_TIME: f64 = 5.0
+/// Seconds without a byte after which nothing sensible can be said.
+priv const STALL: f64 = 10.0
+
+/// `bps` and `left_s` are what to show, 0 while unknown. They hold still until the average has
+/// clearly moved on, so they do not flicker between two neighbours.
+@derive(Copy, Eq, Show)
+pub struct Pace {
+    pub bps: u64 = 0u64
+    pub left_s: u64 = 0u64
+    /// Bytes copied and the seconds they took, both fading at the same rate.
+    pub moved: f64 = 0.0
+    pub secs: f64 = 0.0
+    /// Seconds since the last byte.
+    pub idle: f64 = 0.0
+}
+
+/// Takes in the bytes copied over the last `dt_ns`, with `left` bytes to go. How often it is
+/// called makes no difference.
+pub fn Pace.add(mut p: Pace, moved: u64, left: u64, dt_ns: u64) {
+    let dt = dt_ns.to_f64() / 1000000000.0
+    p.idle = if moved > 0u64 { 0.0 } else { p.idle + dt }
+    if p.stalled() {
+        p = Pace { idle: p.idle }
+        return
+    }
+    // The wait for the first byte says nothing about the speed.
+    if p.moved == 0.0 && moved == 0u64 { return }
+    let keep = std.f64.exp(-dt / MEMORY)
+    p.moved = p.moved * keep + moved.to_f64()
+    p.secs = p.secs * keep + dt
+    if p.secs < FIRST_SPEED { return }
+
+    let speed = p.moved / p.secs
+    let shown = p.bps.to_f64()
+    if speed < shown * 0.95 || speed > shown * 1.05 { p.bps = speed.to_u64() }
+
+    if p.secs < FIRST_TIME { return }
+    let secs = left.to_f64() / speed
+    let next = round_eta(secs)
+    // Down with the clock. Up only once the estimate is well past the point of rounding up.
+    let limit = (p.left_s.to_f64() + eta_step(p.left_s.to_f64()) / 2.0) * 1.2
+    if p.left_s == 0u64 || next < p.left_s || secs > limit { p.left_s = next }
+}
+
+pub fn Pace.stalled(p: Pace) -> bool { p.idle >= STALL }
+
+/// 5 seconds under a minute, whole minutes under an hour, then 5 minutes.
+priv fn eta_step(secs: f64) -> f64 {
+    if secs < 57.5 { 5.0 } else if secs < 3570.0 { 60.0 } else { 300.0 }
+}
+
+/// To the nearest step, and never 0.
+priv fn round_eta(secs: f64) -> u64 {
+    let step = eta_step(secs)
+    std.num.max<u64>((std.f64.floor(secs / step + 0.5) * step).to_u64(), 5u64)
+}
+
+/// Formats a remaining time in steps (`"a few seconds"`, `"about 25 s"`, `"about 1 h 10 min"`).
+pub fn format_eta(secs: u64) -> str {
+    let s = round_eta(secs.to_f64())
+    if s <= 5u64 { return "a few seconds" }
+    if s < 60u64 { return "about ${s} s" }
+    let mins = s / 60u64
+    if mins < 60u64 { return "about ${mins} min" }
+    if mins % 60u64 == 0u64 { "about ${mins / 60u64} h" } else { "about ${mins / 60u64} h ${mins % 60u64} min" }
+}
