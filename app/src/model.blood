@@ -333,8 +333,9 @@ pub struct AppState {
     pub backup_scope: transfer.SyncScope = .AllUserFolders
     pub sync_plan: Option<transfer.SyncPlan> = .None
     pub sync_scanning: bool = false
-    /// Transfer progress, sparkline samples, monotonic clock timestamp, and verified receipt.
+    /// Transfer progress, speed and time left, sparkline samples, monotonic clock timestamp, and verified receipt.
     pub progress: transfer.ProgressSnapshot = transfer.ProgressSnapshot {}
+    pub pace: transfer.Pace = transfer.Pace {}
     pub speed_samples: Vec<f32> = []
     pub last_sample_bytes: u64 = 0u64
     pub last_sample_ns: u64 = 0u64

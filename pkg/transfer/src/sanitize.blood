@@ -123,24 +123,6 @@ pub fn format_speed(bps: u64) -> str {
     "${format_bytes(bps)}/s"
 }
 
-/// Formats estimated remaining duration from remaining bytes and throughput.
-pub fn format_eta(rem_bytes: u64, bps: u64) -> str {
-    if rem_bytes == 0u64 { return "Done" }
-    if bps == 0u64 { return "Calculating…" }
-    let secs = rem_bytes / bps
-    if secs < 1u64 { return "< 1 s" }
-    if secs < 60u64 { return "~${secs} s" }
-    let mins = secs / 60u64
-    let rem_s = secs % 60u64
-    if mins < 60u64 {
-        "~${mins} min ${rem_s} s"
-    } else {
-        let hrs = mins / 60u64
-        let rem_m = mins % 60u64
-        "~${hrs} h ${rem_m} min"
-    }
-}
-
 /// Formats an MTP timestamp (`YYYYMMDDTHHMMSS...`) into `"YYYY-MM-DD HH:MM"` for display.
 pub fn format_mtp_date(raw: str) -> str {
     if raw.len() < 8u64 { return "—" }

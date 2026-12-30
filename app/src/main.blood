@@ -635,28 +635,19 @@ priv fn drain_worker_into_state(
             0u64
         }
         if dt_ns >= 80000000u64 || s.last_sample_ns == 0u64 {
-            let delta = if snap.total_bytes >= s.last_sample_bytes {
-                snap.total_bytes - s.last_sample_bytes
-            } else {
-                0u64
-            }
-            let inst_bps = if dt_ns > 0u64 {
-                (delta * 1000000000u64) / dt_ns
-            } else {
-                0u64
-            }
-            s.last_sample_bytes = snap.total_bytes
+            // The first look only notes where the count stands.
+            let delta = if dt_ns > 0u64 { snap.moved_bytes - s.last_sample_bytes } else { 0u64 }
+            s.last_sample_bytes = snap.moved_bytes
             s.last_sample_ns = now_ns
-            let prev_bps = s.progress.speed_bps
-            let smooth_bps = if prev_bps == 0u64 { inst_bps } else { (prev_bps * 3u64 + inst_bps) / 4u64 }
-            snap.speed_bps = smooth_bps
-            let mb_s = smooth_bps.to_f32() / 1000000.0
+            s.pace.add(delta, snap.grand_total - std.num.min<u64>(snap.grand_total, snap.total_bytes), dt_ns)
+            // The trace stays lively: it only smooths over the last few samples.
+            let inst = if dt_ns > 0u64 { delta.to_f32() * 1000.0 / dt_ns.to_f32() } else { 0.0 }
+            let n = s.speed_samples.len()
+            let mb_s = if n < 2u64 { inst } else { (s.speed_samples[n - 1u64] * 3.0 + inst) / 4.0 }
             s.speed_samples.push(if mb_s < 0.2 { 0.2 } else { mb_s })
             if s.speed_samples.len() > 28u64 {
                 s.speed_samples.drop_front(1u64)
             }
-        } else {
-            snap.speed_bps = s.progress.speed_bps
         }
         s.progress = move snap
         if s.progress.grand_total > 0u64 {
@@ -802,6 +793,7 @@ priv fn execute_actions(
                 }
                 if move picked is .Some(paths) && !paths.is_empty() {
                     worker.cancel.with { a => a.store(false, .Relaxed) }
+                    reset_pace(mut s)
                     s.progress = transfer.ProgressSnapshot {
                         active: true
                         is_upload: true
@@ -977,10 +969,10 @@ pub fn build_demo_snapshot(screen: str) -> AppState {
         current_file: "straße_rain_4k60.mp4"
         file_bytes: 180000u64
         file_total: 327680u64
-        total_bytes: 492000000u64
-        grand_total: 840000000u64
-        speed_bps: 86400000u64
+        total_bytes: 4920000000u64
+        grand_total: 8400000000u64
     }
+    let pace = transfer.Pace { bps: 86400000u64, left_s: 40u64 }
     let samples: Vec<f32> = [42.0, 58.0, 64.0, 71.0, 69.0, 82.0, 88.0, 84.0, 91.0, 86.0, 79.0, 85.0, 93.0, 89.0, 86.4]
     let receipt = transfer.TransferReceipt {
         session_gen: 1u64
@@ -1025,6 +1017,7 @@ pub fn build_demo_snapshot(screen: str) -> AppState {
         "draining" => {
             state.modal = .DrainReview
             state.progress = snapshot
+            state.pace = pace
             state.speed_samples = samples
         }
         "drained" => {
@@ -1047,6 +1040,7 @@ pub fn build_demo_snapshot(screen: str) -> AppState {
         }
         "transfer" => {
             state.progress = snapshot
+            state.pace = pace
             state.speed_samples = samples
         }
         "receipt" => {

@@ -159,7 +159,7 @@ priv fn drain_review(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         return
     }
     let skipped = if plan.skipped_imported > 0u64 { " ${plan.skipped_imported} more already on your Mac." } else { "" }
-    drain_title(mut v, device_name(s), plural(n, "new file"), "${transfer.format_bytes(plan.total_bytes)}, ${eta_words(plan.total_bytes, TYPICAL_BPS)}.${skipped}", p)
+    drain_title(mut v, device_name(s), plural(n, "new file"), "${transfer.format_bytes(plan.total_bytes)}, ${transfer.format_eta(plan.total_bytes / TYPICAL_BPS)}.${skipped}", p)
     v.spacer("a", .Fill, .Fixed { pt: 20.0 })
 
     let names: [str; 4] = ["Photos", "Videos", "Screenshots", "Downloads"]
@@ -229,10 +229,9 @@ priv fn drain_running(s: AppState, k: f32, p: Palette, mut v: ui.View<Msg>) {
     v.spacer("a", .Fill, .Fixed { pt: 26.0 })
     draw_throughput(mut v, "trace", s.speed_samples.view_of(), 376.0, 72.0, p)
     v.row("rate", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 10.0 } }) { mut v =>
-        let left = g.grand_total - std.num.min<u64>(g.grand_total, g.total_bytes)
-        v.text("speed", if g.speed_bps == 0u64 { "Starting…" } else { transfer.format_speed(g.speed_bps) }, line)
+        v.text("speed", speed_words(s), line)
         v.space()
-        if g.speed_bps > 0u64 { v.text("eta", "${eta_words(left, g.speed_bps)} left", line) }
+        if s.pace.left_s > 0u64 { v.text("eta", "${transfer.format_eta(s.pace.left_s)} left", line) }
     }
     v.space()
     v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -299,7 +298,7 @@ priv fn backup_sheet(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         ("Checking for changes…", "Comparing the phone’s folders with the backup on your Mac.")
     } else if s.sync_plan is .Some(plan) {
         if pending > 0u64 {
-            ("${plural(pending, "file")} to back up", "${plan.new_files} new and ${plan.updated_files} changed, ${transfer.format_bytes(plan.total_copy_bytes)}, ${eta_words(plan.total_copy_bytes, TYPICAL_BPS)}. ${plan.unchanged_count} already match.")
+            ("${plural(pending, "file")} to back up", "${plan.new_files} new and ${plan.updated_files} changed, ${transfer.format_bytes(plan.total_copy_bytes)}, ${transfer.format_eta(plan.total_copy_bytes / TYPICAL_BPS)}. ${plan.unchanged_count} already match.")
         } else {
             ("Backup is up to date", "${plural(plan.unchanged_count, "file")} match, ${transfer.format_bytes(plan.unchanged_bytes)}.")
         }

@@ -88,6 +88,7 @@ test "gold-standard Drain resilience: disconnect mid-transfer, reconnect, comple
         provide { demo.DemoPipe(shared.share()) } {
             let sess = mtp.Session.open()?
             let j2 = Journal.load(journal_path)
+            let moved_before = prog.with_mutex { p => p.moved_bytes }
             let r2 = run_download_batch(
                 mut sess,
                 serial,
@@ -108,6 +109,9 @@ test "gold-standard Drain resilience: disconnect mid-transfer, reconnect, comple
             assert r2.skipped_count + r2.copied_count == 4u64
             assert r2.skipped_count >= 1u64
             assert r2.copied_count >= 1u64
+            // Files that were already here count as done, but not towards the speed.
+            let (moved, done) = prog.with_mutex { p => (p.moved_bytes - moved_before, p.total_bytes) }
+            assert moved == r2.total_bytes_copied && moved < done
             final_verified = move r2.verified
 
             // Phase 3: Prove every single one of the 4 files landed cleanly with exact size,
@@ -348,4 +352,83 @@ test "a copied file is known again although Android renumbers its folders" {
     assert !j.is_imported("B", later)
     later.size = 501u64
     assert !j.is_imported("A", later)
+}
+
+/// A copy over a rough cable, moving on in ticks of 80 ms. Every tick has its own speed, every two
+/// seconds bring a faster or slower file, and between files nothing moves.
+priv struct Rehearsal {
+    pace: Pace = Pace {}
+    left: u64
+    /// Ticks from one look at the progress to the next.
+    look: u64 = 1u64
+    dice: u64
+    level: u64 = 100u64
+    tick: u64 = 0u64
+    unseen: u64 = 0u64
+    /// Every time left that was on screen, in order. 0 is none.
+    times: Vec<u64> = [0u64]
+    speeds: u64 = 0u64
+}
+
+priv fn Rehearsal.roll(mut r: Rehearsal, sides: u64) -> u64 {
+    r.dice = (r.dice * 48271u64) % 2147483647u64
+    r.dice % sides
+}
+
+priv fn Rehearsal.run(mut r: Rehearsal, secs: u64, bps: u64) {
+    for _ in 0..(secs * 1000u64 / 80u64) {
+        if r.left == 0u64 { return }
+        if r.tick % 25u64 == 0u64 { r.level = 70u64 + r.roll(61u64) }
+        let speed = bps * r.level / 100u64 * (30u64 + r.roll(141u64)) / 100u64
+        let moved = if r.tick % 9u64 == 8u64 { 0u64 } else { std.num.min<u64>(r.left, speed * 80u64 / 1000u64) }
+        r.left -= moved
+        r.unseen += moved
+        r.tick += 1u64
+        if r.tick % r.look != 0u64 { continue }
+        let bps_shown = r.pace.bps
+        r.pace.add(r.unseen, r.left, r.look * 80000000u64)
+        r.unseen = 0u64
+        if r.pace.bps != bps_shown { r.speeds += 1u64 }
+        if r.pace.left_s != r.times[r.times.len() - 1u64] { r.times.push(r.pace.left_s) }
+    }
+}
+
+test "the time left settles first, then only ever counts down on a rough cable" (seed: u64) {
+    for look in [1u64, 5u64] {
+        let r = Rehearsal { left: 12000000000u64, dice: seed + 1u64, look }
+        r.run(4u64, 80000000u64)
+        assert r.pace.bps > 0u64 && r.times == [0u64]
+        r.run(600u64, 80000000u64)
+        assert r.left == 0u64 && r.pace.left_s == 5u64
+        for i in 2..r.times.len() { assert r.times[i] < r.times[i - 1u64] }
+        // About 170 seconds.
+        assert r.times.len() <= 16u64 && r.speeds <= 30u64
+    }
+}
+
+test "the time left follows a lasting slowdown, and says nothing while the phone does" (seed: u64) {
+    for look in [1u64, 10u64] {
+        let r = Rehearsal { left: 12000000000u64, dice: seed + 1u64, look }
+        r.run(60u64, 80000000u64)
+        let before = r.pace.left_s
+        // A hiccup is not news.
+        r.run(2u64, 0u64)
+        assert r.pace.left_s <= before
+        r.run(90u64, 20000000u64)
+        // One tick in nine moves nothing.
+        let truth = r.left * 9u64 / 8u64 / 20000000u64
+        assert r.pace.left_s > before && r.pace.left_s * 10u64 > truth * 6u64 && r.pace.left_s * 10u64 < truth * 13u64
+
+        r.run(12u64, 0u64)
+        assert r.pace.stalled() && r.pace.left_s == 0u64 && r.pace.bps == 0u64
+        // The wait does not count against what comes after it.
+        r.run(8u64, 80000000u64)
+        let after = r.left * 9u64 / 8u64 / 80000000u64
+        assert r.pace.left_s * 10u64 > after * 6u64 && r.pace.left_s * 10u64 < after * 15u64
+    }
+}
+
+test "a remaining time is told in steps that suit it" {
+    let told = [format_eta(s) for s in [0u64, 4u64, 23u64, 58u64, 202u64, 3580u64, 4100u64]]
+    assert told == ["a few seconds", "a few seconds", "about 25 s", "about 1 min", "about 3 min", "about 1 h", "about 1 h 10 min"]
 }

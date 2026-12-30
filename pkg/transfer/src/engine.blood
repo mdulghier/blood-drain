@@ -250,7 +250,8 @@ pub struct ProgressSnapshot {
     pub file_total: u64 = 0u64
     pub total_bytes: u64 = 0u64
     pub grand_total: u64 = 0u64
-    pub speed_bps: u64 = 0u64
+    /// Bytes that really crossed the cable, over all transfers. `total_bytes` also jumps over skipped files.
+    pub moved_bytes: u64 = 0u64
     pub speed_samples: Vec<u64> = []
 }
 
@@ -344,6 +345,7 @@ pub fn run_download_batch(
                 cancel,
             ) { file_got, file_tot =>
                 progress.with_mutex { mut p =>
+                    p.moved_bytes += file_got - p.file_bytes
                     p.file_bytes = file_got
                     p.file_total = file_tot
                     p.total_bytes = base_bytes + file_got

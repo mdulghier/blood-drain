@@ -1221,6 +1221,7 @@ priv fn handle_session_cmd(
                 let ok = try {
                     let _ = transfer.upload_one_stream(mut session, pth, storage_id, parent, cancel) { got, tot =>
                         progress.with_mutex { mut p =>
+                            p.moved_bytes += got - p.file_bytes
                             p.file_bytes = got
                             p.file_total = tot
                             p.total_bytes = base_bytes + got

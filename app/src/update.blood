@@ -105,11 +105,17 @@ priv fn reveal(mut s: AppState, ix: u64) {
     s.scroll_to = .Some(to)
 }
 
-priv fn begin_transfer(mut s: AppState, files: u64, bytes: u64, first: str) {
-    s.receipt = .None
+/// Forgets the speed of the last transfer.
+priv fn reset_pace(mut s: AppState) {
+    s.pace = transfer.Pace {}
     s.speed_samples.clear()
     s.last_sample_bytes = 0u64
     s.last_sample_ns = 0u64
+}
+
+priv fn begin_transfer(mut s: AppState, files: u64, bytes: u64, first: str) {
+    s.receipt = .None
+    reset_pace(mut s)
     s.progress = transfer.ProgressSnapshot {
         active: true
         is_upload: false
