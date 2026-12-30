@@ -1,0 +1,5 @@
+/// Pure-Blood PTP/MTP 1.1 binary wire protocol, framing, and transport seam.
+Package {
+    name: "ptp"
+    caps: []
+}

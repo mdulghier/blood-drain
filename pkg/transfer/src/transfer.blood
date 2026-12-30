@@ -1,0 +1,4 @@
+namespace transfer
+
+/// Atomic streaming transfer engine and persistent import journal.
+pub const JOURNAL_VERSION: u32 = 1u32

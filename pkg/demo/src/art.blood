@@ -1,0 +1,384 @@
+/// Photographic procedural JPEG thumbnail generator for Demo Phone using pure-Blood `pkg/image`.
+/// Renders smooth 240×180 atmospheric scenes (soft gradients, Gaussian-like bokeh, layered mountain
+/// haze, golden-hour blooms, cinema tones, subtle film grain & vignette) with zero blocky pixel art.
+namespace demo
+
+@derive(Copy, Eq, Show)
+pub enum SceneKind {
+    Sunset
+    Alpine
+    TokyoNeon
+    Botanical
+    Espresso
+    Aurora
+    Architecture
+    ScreenshotUi
+    VideoCinema
+    GoldenBeach
+}
+
+@derive(Copy)
+struct Rgb {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+}
+
+priv fn rgb(r: f64, g: f64, b: f64) -> Rgb {
+    Rgb { r, g, b }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    let k = clamp01(t)
+    a + (b - a) * k
+}
+
+priv fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = clamp01((x - e0) / (e1 - e0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn mix3(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    Rgb { r: lerp(a.r, b.r, t), g: lerp(a.g, b.g, t), b: lerp(a.b, b.b, t) }
+}
+
+priv fn add3(a: Rgb, b: Rgb) -> Rgb {
+    Rgb { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b }
+}
+
+priv fn scale3(a: Rgb, s: f64) -> Rgb {
+    Rgb { r: a.r * s, g: a.g * s, b: a.b * s }
+}
+
+/// Fast smooth sine approximation on arbitrary `x` (periodic with period 2π, ~0.001 accuracy).
+priv fn approx_sin(x: f64) -> f64 {
+    let two_pi = 6.283185307179586
+    let pi = 3.141592653589793
+    let cycles = (x / two_pi).to_i64().to_f64()
+    let t = x - cycles * two_pi
+    if t > pi { t -= two_pi }
+    if t < -pi { t += two_pi }
+    let abs_t = if t < 0.0 { -t } else { t }
+    let y = 1.27323954 * t - 0.405284735 * t * abs_t
+    let abs_y = if y < 0.0 { -y } else { y }
+    0.225 * (y * abs_y - y) + y
+}
+
+priv fn approx_cos(x: f64) -> f64 {
+    approx_sin(x + 1.5707963267948966)
+}
+
+priv fn approx_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x > 1.0 { x * 0.5 } else { 0.5 * (x + 1.0) }
+    for _ in 0..5 {
+        g = 0.5 * (g + x / g)
+    }
+    g
+}
+
+/// Fast soft radial falloff (approx exp(-d² / r²)) for creamy optical bokeh & light blooms.
+priv fn soft_glow(ux: f64, uy: f64, cx: f64, cy: f64, radius: f64) -> f64 {
+    let dx = (ux - cx) * 1.3333
+    let dy = uy - cy
+    let d2 = (dx * dx + dy * dy) / (radius * radius)
+    let denom = 1.0 + d2 + 0.5 * d2 * d2 + 0.18 * d2 * d2 * d2
+    1.0 / denom
+}
+
+/// Soft antialiased lens-bokeh disc with subtle optical rim.
+priv fn bokeh_disc(ux: f64, uy: f64, cx: f64, cy: f64, r: f64, feather: f64) -> f64 {
+    let dx = (ux - cx) * 1.3333
+    let dy = uy - cy
+    let d2 = dx * dx + dy * dy
+    let r_out = r + feather
+    let r_in = if r > feather { r - feather } else { 0.0 }
+    if d2 >= r_out * r_out { return 0.0 }
+    if d2 <= r_in * r_in { return 0.85 + 0.15 * (d2 / (r * r + 0.0001)) }
+    let d = approx_sqrt(d2)
+    1.0 - smoothstep(r_in, r_out, d)
+}
+
+/// Deterministic micro film-grain in [-0.5, 0.5] to banish 8-bit gradient banding.
+@overflow(wrap)
+priv fn grain(x: u64, y: u64, seed: u64) -> f64 {
+    let h = ((x * 374761393u64) ^ (y * 668265263u64) ^ (seed * 2147483647u64)) * 1274126177u64
+    let m = ((h >> 16u64) & 255u64).to_f64() / 255.0
+    m - 0.5
+}
+
+priv fn to_srgb_byte(v: f64) -> u8 {
+    let c = clamp01(v)
+    let mapped = c / (0.85 + 0.15 * c)
+    let b = (clamp01(mapped) * 255.0 + 0.5).to_i64()
+    if b < 0i64 { 0u8 } else if b > 255i64 { 255u8 } else { b.to_u8() }
+}
+
+/// Renders a lush 240×180 photographic scene and encodes it as a crisp JPEG thumbnail.
+pub fn make_thumb_jpeg(kind: SceneKind, seed: u64) -> Vec<u8> {
+    let w: u64 = 240u64
+    let h: u64 = 180u64
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+
+    let inv_w = 1.0 / (w - 1u64).to_f64()
+    let inv_h = 1.0 / (h - 1u64).to_f64()
+
+    for y in 0..h {
+        let v = y.to_f64() * inv_h
+        for x in 0..w {
+            let u = x.to_f64() * inv_w
+            let col = sample_scene(kind, u, v, seed)
+
+            // Subtle optical lens vignette + delicate 35mm grain
+            let vx = (u - 0.5) * 1.15
+            let vy = (v - 0.5) * 1.15
+            let vig = 1.0 - 0.22 * (vx * vx + vy * vy)
+            let g = grain(x, y, seed) * 0.014
+
+            px.push(to_srgb_byte(col.r * vig + g))
+            px.push(to_srgb_byte(col.g * vig + g))
+            px.push(to_srgb_byte(col.b * vig + g))
+            px.push(255u8)
+        }
+    }
+
+    let img = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+    try {
+        image.jpeg_encode(img, 88u32)?
+    } catch {
+        _ => []
+    }
+}
+
+priv fn sample_scene(kind: SceneKind, u: f64, v: f64, seed: u64) -> Rgb {
+    let shift = ((seed % 17u64).to_f64() - 8.0) * 0.012
+    match kind {
+        SceneKind.Sunset => {
+            let horizon = 0.58
+            let sun_x = 0.54 + shift
+            let sun_y = 0.44
+            if v < horizon {
+                let t = v / horizon
+                let sky_hi = rgb(0.09, 0.11, 0.24)
+                let sky_mid = rgb(0.52, 0.24, 0.34)
+                let sky_lo = rgb(0.96, 0.54, 0.29)
+                let base = if t < 0.52 {
+                    mix3(sky_hi, sky_mid, smoothstep(0.0, 0.52, t))
+                } else {
+                    mix3(sky_mid, sky_lo, smoothstep(0.52, 1.0, t))
+                }
+                let halo = soft_glow(u, v, sun_x, sun_y, 0.28)
+                let core = soft_glow(u, v, sun_x, sun_y, 0.075)
+                let cloud = smoothstep(0.18, 0.52, approx_sin(u * 9.0 + v * 14.0 + 1.1) * approx_cos(u * 4.5 - 0.8)) * (1.0 - t) * 0.14
+                let c = add3(base, scale3(rgb(1.0, 0.72, 0.42), halo * 0.48))
+                let c2 = add3(c, scale3(rgb(1.0, 0.94, 0.78), core * 0.75))
+                let c3 = mix3(c2, rgb(0.95, 0.62, 0.44), cloud)
+                let ridge = horizon - 0.045 * smoothstep(0.55, 1.0, u) * (0.6 + 0.4 * approx_sin(u * 12.0))
+                if v > ridge {
+                    let edge = smoothstep(ridge, ridge + 0.012, v)
+                    return mix3(c3, rgb(0.10, 0.07, 0.12), edge * 0.88)
+                }
+                c3
+            } else {
+                let dt = (v - horizon) / (1.0 - horizon)
+                let sea = mix3(rgb(0.36, 0.17, 0.21), rgb(0.06, 0.07, 0.13), smoothstep(0.0, 1.0, dt))
+                let spread = 0.05 + dt * 0.22
+                let dx = (u - sun_x) / spread
+                let shimmer = (1.0 / (1.0 + dx * dx * 2.2)) * (0.55 + 0.45 * approx_sin(v * 145.0 + approx_sin(u * 26.0) * 1.4))
+                let glow = soft_glow(u, v, sun_x, horizon, 0.30) * 0.42
+                let out = add3(sea, scale3(rgb(1.0, 0.64, 0.34), shimmer * (0.68 - 0.32 * dt) + glow))
+                mix3(out, rgb(0.94, 0.56, 0.34), (1.0 - smoothstep(0.0, 0.04, dt)) * 0.35)
+            }
+        }
+        SceneKind.Alpine => {
+            let sky = mix3(rgb(0.10, 0.18, 0.34), rgb(0.66, 0.76, 0.86), smoothstep(0.0, 0.68, v))
+            let warm_glow = soft_glow(u, v, 0.78 + shift, 0.42, 0.42)
+            let c = add3(sky, scale3(rgb(0.96, 0.72, 0.54), warm_glow * 0.30))
+
+            let r1 = 0.40 + 0.075 * approx_sin(u * 6.2 + 0.6) + 0.035 * approx_sin(u * 14.5 + 1.2)
+            let r2 = 0.53 + 0.065 * approx_sin(u * 5.0 + 2.4) + 0.025 * approx_cos(u * 12.0)
+            let r3 = 0.68 + 0.055 * approx_sin(u * 4.2 + 4.1) + 0.020 * approx_sin(u * 11.0 + 0.4)
+
+            if v > r1 {
+                let m = smoothstep(r1, r1 + 0.010, v)
+                let mist = smoothstep(0.0, 0.22, v - r1)
+                let peak = mix3(rgb(0.60, 0.69, 0.80), rgb(0.36, 0.45, 0.58), mist)
+                c = mix3(c, peak, m)
+            }
+            if v > r2 {
+                let m = smoothstep(r2, r2 + 0.010, v)
+                let shade = mix3(rgb(0.23, 0.30, 0.42), rgb(0.14, 0.19, 0.28), smoothstep(0.0, 0.24, v - r2))
+                c = mix3(c, shade, m)
+            }
+            if v > r3 {
+                let m = smoothstep(r3, r3 + 0.010, v)
+                let fore = mix3(rgb(0.08, 0.12, 0.18), rgb(0.04, 0.07, 0.11), smoothstep(0.0, 0.25, v - r3))
+                c = mix3(c, fore, m)
+            }
+            c
+        }
+        SceneKind.TokyoNeon => {
+            let c = mix3(rgb(0.04, 0.05, 0.10), rgb(0.10, 0.07, 0.14), smoothstep(0.0, 1.0, v))
+            c = add3(c, scale3(rgb(0.92, 0.22, 0.42), soft_glow(u, v, 0.26 + shift, 0.46, 0.28) * 0.46))
+            c = add3(c, scale3(rgb(0.18, 0.72, 0.88), soft_glow(u, v, 0.74 - shift, 0.40, 0.26) * 0.42))
+            c = add3(c, scale3(rgb(1.00, 0.68, 0.26), soft_glow(u, v, 0.50, 0.56, 0.30) * 0.38))
+
+            c = add3(c, scale3(rgb(1.00, 0.74, 0.36), bokeh_disc(u, v, 0.48 + shift, 0.36, 0.095, 0.022) * 0.58))
+            c = add3(c, scale3(rgb(0.98, 0.28, 0.48), bokeh_disc(u, v, 0.23, 0.42, 0.080, 0.020) * 0.52))
+            c = add3(c, scale3(rgb(0.28, 0.86, 0.96), bokeh_disc(u, v, 0.76, 0.34, 0.075, 0.018) * 0.50))
+            c = add3(c, scale3(rgb(1.00, 0.84, 0.54), bokeh_disc(u, v, 0.62, 0.54, 0.062, 0.016) * 0.48))
+            c = add3(c, scale3(rgb(0.96, 0.42, 0.32), bokeh_disc(u, v, 0.34, 0.60, 0.055, 0.015) * 0.44))
+            c = add3(c, scale3(rgb(0.46, 0.76, 1.00), bokeh_disc(u, v, 0.84, 0.58, 0.050, 0.014) * 0.40))
+            c = add3(c, scale3(rgb(1.00, 0.92, 0.74), bokeh_disc(u, v, 0.16, 0.66, 0.042, 0.012) * 0.34))
+
+            if v > 0.72 {
+                let rt = smoothstep(0.72, 1.0, v)
+                let streak = 0.5 + 0.5 * approx_sin(u * 62.0 + approx_sin(v * 20.0))
+                let refl = add3(
+                    scale3(rgb(0.88, 0.26, 0.44), soft_glow(u, 0.78, 0.26, 0.78, 0.18)),
+                    scale3(rgb(0.22, 0.72, 0.88), soft_glow(u, 0.78, 0.74, 0.78, 0.18)),
+                )
+                c = mix3(c, add3(rgb(0.05, 0.05, 0.09), scale3(refl, 0.35 + 0.25 * streak)), rt * 0.75)
+            }
+            c
+        }
+        SceneKind.Botanical => {
+            let base = mix3(rgb(0.05, 0.16, 0.11), rgb(0.14, 0.36, 0.20), smoothstep(0.0, 1.0, u * 0.4 + (1.0 - v) * 0.6))
+            let shaft1 = smoothstep(0.35, 0.95, approx_cos((u * 0.9 + v * 0.45 - 0.52) * 6.5))
+            let shaft2 = smoothstep(0.45, 0.98, approx_cos((u * 1.1 + v * 0.55 - 0.85) * 9.0))
+            let c = add3(base, scale3(rgb(0.55, 0.78, 0.42), (shaft1 * 0.24 + shaft2 * 0.16) * (1.0 - v * 0.4)))
+            let stalk_a = soft_glow(u, 0.5, 0.22 + v * 0.04, 0.5, 0.042)
+            let stalk_b = soft_glow(u, 0.5, 0.64 - v * 0.03, 0.5, 0.055)
+            let stalk_c = soft_glow(u, 0.5, 0.82 + v * 0.02, 0.5, 0.035)
+            c = mix3(c, rgb(0.04, 0.12, 0.07), clamp01(stalk_a * 0.65 + stalk_b * 0.72 + stalk_c * 0.55))
+            c = add3(c, scale3(rgb(0.86, 0.96, 0.64), bokeh_disc(u, v, 0.74 + shift, 0.24, 0.085, 0.028) * 0.46))
+            c = add3(c, scale3(rgb(0.72, 0.92, 0.56), bokeh_disc(u, v, 0.42, 0.32, 0.060, 0.024) * 0.32))
+            c = add3(c, scale3(rgb(0.92, 0.98, 0.76), soft_glow(u, v, 0.82, 0.14, 0.26) * 0.40))
+            c
+        }
+        SceneKind.Espresso => {
+            let grain_wave = 0.5 + 0.5 * approx_sin(v * 38.0 + approx_sin(u * 9.0) * 1.6)
+            let table = mix3(rgb(0.14, 0.09, 0.07), rgb(0.20, 0.13, 0.09), grain_wave * 0.45 + (1.0 - v) * 0.35)
+            let dx = (u - 0.50) * 1.3333
+            let dy = v - 0.51
+            let d = approx_sqrt(dx * dx + dy * dy)
+            let sdx = (u - 0.535) * 1.3333
+            let sdy = v - 0.555
+            let sd = approx_sqrt(sdx * sdx + sdy * sdy)
+            let shadow = 1.0 - smoothstep(0.28, 0.44, sd)
+            let c = mix3(table, rgb(0.04, 0.025, 0.02), shadow * 0.62)
+
+            let cup_mask = 1.0 - smoothstep(0.325, 0.340, d)
+            if cup_mask > 0.001 {
+                let rim_light = clamp01(0.68 - dx * 0.75 - dy * 0.75)
+                let ceramic = mix3(rgb(0.68, 0.65, 0.61), rgb(0.95, 0.93, 0.90), rim_light)
+                let inner_mask = 1.0 - smoothstep(0.270, 0.285, d)
+                let crema = mix3(rgb(0.46, 0.26, 0.13), rgb(0.64, 0.39, 0.20), clamp01(0.7 - d * 1.5))
+                let fx = dx * 4.2
+                let fy = (dy + 0.02) * 4.2
+                let foam_a = soft_glow(u, v, 0.50, 0.49, 0.125)
+                let foam_b = soft_glow(u, v, 0.46, 0.47, 0.075)
+                let foam_c = soft_glow(u, v, 0.54, 0.47, 0.075)
+                let ripple = 0.5 + 0.5 * approx_cos(fx * 2.8 + approx_sin(fy * 2.2))
+                let foam = smoothstep(0.42, 0.78, (foam_a * 0.55 + foam_b * 0.32 + foam_c * 0.32) * (0.78 + 0.22 * ripple))
+                let coffee = mix3(crema, rgb(0.96, 0.91, 0.83), foam * 0.88)
+                let cup_col = mix3(ceramic, coffee, inner_mask)
+                c = mix3(c, cup_col, cup_mask)
+            }
+            c
+        }
+        SceneKind.Aurora => {
+            let sky = mix3(rgb(0.03, 0.05, 0.11), rgb(0.06, 0.11, 0.18), smoothstep(0.0, 0.72, v))
+            let curtain1 = 0.30 + 0.11 * approx_sin(u * 5.2 + shift * 8.0) + 0.04 * approx_cos(u * 11.0)
+            let d1 = (v - curtain1) / 0.15
+            let band1 = (1.0 / (1.0 + d1 * d1 * 2.4)) * (0.65 + 0.35 * approx_sin(u * 18.0 + v * 6.0))
+            let curtain2 = 0.42 + 0.09 * approx_cos(u * 4.4 - 0.9)
+            let d2 = (v - curtain2) / 0.18
+            let band2 = (1.0 / (1.0 + d2 * d2 * 2.8)) * (0.60 + 0.40 * approx_cos(u * 14.0 - 1.2))
+
+            let col1 = mix3(rgb(0.14, 0.92, 0.66), rgb(0.48, 0.38, 0.96), smoothstep(0.0, 1.0, u))
+            let col2 = mix3(rgb(0.18, 0.76, 0.88), rgb(0.66, 0.32, 0.88), smoothstep(0.0, 1.0, 1.0 - u))
+            let c = add3(sky, add3(scale3(col1, band1 * 0.62), scale3(col2, band2 * 0.40)))
+
+            let ridge = 0.68 - 0.08 * approx_sin(u * 4.5 + 0.5) * approx_sin(u * 4.5 + 0.5)
+            if v > ridge && v < 0.74 {
+                c = mix3(c, rgb(0.03, 0.05, 0.08), smoothstep(ridge, ridge + 0.014, v))
+            } else if v >= 0.74 {
+                let refl = add3(scale3(col1, 0.24 * soft_glow(u, 0.84, 0.45, 0.84, 0.38)), scale3(col2, 0.16))
+                let water = mix3(rgb(0.03, 0.06, 0.10), rgb(0.05, 0.10, 0.14), 0.5 + 0.5 * approx_sin(v * 90.0))
+                c = add3(water, refl)
+            }
+            c
+        }
+        SceneKind.Architecture => {
+            let sky = mix3(rgb(0.14, 0.34, 0.66), rgb(0.58, 0.76, 0.92), smoothstep(0.0, 1.0, v))
+            let diag = u * 0.82 + v * 0.58
+            if diag < 0.76 {
+                let edge = smoothstep(0.752, 0.760, diag)
+                return mix3(sky, rgb(0.86, 0.88, 0.91), edge)
+            }
+            let wall = mix3(rgb(0.76, 0.79, 0.83), rgb(0.42, 0.47, 0.54), smoothstep(0.76, 1.32, diag))
+            let panel_x = (u * 10.0) - (u * 10.0).to_i64().to_f64()
+            let panel_y = (v * 8.0) - (v * 8.0).to_i64().to_f64()
+            let mullion = if panel_x < 0.06 || panel_y < 0.07 { 1.0 } else { 0.0 }
+            let sheen = soft_glow(u, v, 0.76, 0.48, 0.35) * 0.22
+            add3(mix3(wall, rgb(0.28, 0.34, 0.42), mullion * 0.55), scale3(rgb(0.92, 0.96, 1.0), sheen))
+        }
+        SceneKind.ScreenshotUi => {
+            let bg = mix3(rgb(0.07, 0.08, 0.11), rgb(0.05, 0.06, 0.08), v)
+            let c = add3(bg, scale3(rgb(0.90, 0.34, 0.24), soft_glow(u, v, 0.30, 0.22, 0.38) * 0.22))
+            if u > 0.10 && u < 0.90 && v > 0.14 && v < 0.48 {
+                let card = mix3(rgb(0.15, 0.17, 0.22), rgb(0.11, 0.12, 0.16), (v - 0.14) / 0.34)
+                let pill = if u > 0.15 && u < 0.36 && v > 0.21 && v < 0.28 {
+                    rgb(0.95, 0.34, 0.22)
+                } else if u > 0.15 && u < 0.68 && v > 0.33 && v < 0.37 {
+                    rgb(0.72, 0.75, 0.82)
+                } else if u > 0.15 && u < 0.52 && v > 0.40 && v < 0.43 {
+                    rgb(0.36, 0.40, 0.48)
+                } else {
+                    card
+                }
+                return pill
+            }
+            if v > 0.55 && v < 0.86 && ((u > 0.10 && u < 0.47) || (u > 0.53 && u < 0.90)) {
+                if v > 0.62 && v < 0.68 && ((u > 0.15 && u < 0.32) || (u > 0.58 && u < 0.76)) {
+                    return rgb(0.62, 0.66, 0.74)
+                }
+                return rgb(0.12, 0.13, 0.17)
+            }
+            c
+        }
+        SceneKind.VideoCinema => {
+            if v < 0.11 || v > 0.89 {
+                return rgb(0.025, 0.027, 0.032)
+            }
+            let base = mix3(rgb(0.06, 0.13, 0.18), rgb(0.16, 0.10, 0.12), smoothstep(0.11, 0.89, v))
+            let flare = soft_glow(u, v, 0.46 + shift, 0.48, 0.30) * 0.52
+            let anamorphic = (1.0 / (1.0 + ((v - 0.48) * 26.0) * ((v - 0.48) * 26.0))) * (0.28 + 0.35 * soft_glow(u, 0.48, 0.46, 0.48, 0.45))
+            let c = add3(base, scale3(rgb(0.98, 0.56, 0.28), flare))
+            let c2 = add3(c, scale3(rgb(0.46, 0.78, 0.96), anamorphic * 0.55))
+            add3(c2, scale3(rgb(1.0, 0.78, 0.48), bokeh_disc(u, v, 0.72, 0.42, 0.055, 0.020) * 0.42))
+        }
+        SceneKind.GoldenBeach => {
+            if v < 0.48 {
+                let sky = mix3(rgb(0.26, 0.52, 0.78), rgb(0.96, 0.80, 0.64), smoothstep(0.0, 0.48, v))
+                add3(sky, scale3(rgb(1.0, 0.92, 0.76), soft_glow(u, v, 0.32 + shift, 0.36, 0.34) * 0.34))
+            } else if v < 0.72 {
+                let t = (v - 0.48) / 0.24
+                let sea = mix3(rgb(0.12, 0.44, 0.58), rgb(0.24, 0.64, 0.68), smoothstep(0.0, 0.85, t))
+                let foam_line = 0.69 + 0.015 * approx_sin(u * 14.0 + 0.8)
+                let foam = smoothstep(foam_line - 0.018, foam_line, v) * (1.0 - smoothstep(foam_line, foam_line + 0.018, v))
+                mix3(sea, rgb(0.94, 0.95, 0.94), foam * 0.78)
+            } else {
+                let t = (v - 0.72) / 0.28
+                let sand = mix3(rgb(0.86, 0.75, 0.60), rgb(0.72, 0.59, 0.44), smoothstep(0.0, 1.0, t))
+                let wet = 1.0 - smoothstep(0.0, 0.22, t)
+                mix3(sand, rgb(0.62, 0.54, 0.45), wet * 0.38)
+            }
+        }
+    }
+}

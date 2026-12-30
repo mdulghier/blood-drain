@@ -1,0 +1,219 @@
+/// PTP 1.1 / MTP 1.1 protocol opcodes, response codes, object formats, and property codes.
+namespace ptp
+
+// USB Bulk-Only container types (PIMA 15740 / MTP 1.1)
+pub const CONTAINER_CMD: u16 = 0x0001u16
+pub const CONTAINER_DATA: u16 = 0x0002u16
+pub const CONTAINER_RESP: u16 = 0x0003u16
+pub const CONTAINER_EVENT: u16 = 0x0004u16
+
+/// Fixed size of a PTP/MTP USB bulk container header in bytes.
+pub const HEADER_SIZE: u64 = 12u64
+
+/// 32-bit container length sentinel used when a payload is >= 4 GiB (0xFFFFFFFF bytes).
+pub const SIZE_SENTINEL_32: u32 = 0xFFFFFFFFu32
+
+/// Root object parent handle in PTP/MTP.
+pub const HANDLE_ROOT: u32 = 0xFFFFFFFFu32
+/// All-handles / all-formats wildcard in GetObjectHandles.
+pub const HANDLE_ALL: u32 = 0x00000000u32
+
+// Operation codes
+pub const OP_GET_DEVICE_INFO: u16 = 0x1001u16
+pub const OP_OPEN_SESSION: u16 = 0x1002u16
+pub const OP_CLOSE_SESSION: u16 = 0x1003u16
+pub const OP_GET_STORAGE_IDS: u16 = 0x1004u16
+pub const OP_GET_STORAGE_INFO: u16 = 0x1005u16
+pub const OP_GET_NUM_OBJECTS: u16 = 0x1006u16
+pub const OP_GET_OBJECT_HANDLES: u16 = 0x1007u16
+pub const OP_GET_OBJECT_INFO: u16 = 0x1008u16
+pub const OP_GET_OBJECT: u16 = 0x1009u16
+pub const OP_GET_THUMB: u16 = 0x100Au16
+pub const OP_DELETE_OBJECT: u16 = 0x100Bu16
+pub const OP_SEND_OBJECT_INFO: u16 = 0x100Cu16
+pub const OP_SEND_OBJECT: u16 = 0x100Du16
+pub const OP_GET_PARTIAL_OBJECT: u16 = 0x101Bu16
+pub const OP_GET_PARTIAL_OBJECT_64: u16 = 0x95C1u16
+pub const OP_GET_OBJECT_PROPS_SUPPORTED: u16 = 0x9801u16
+pub const OP_GET_OBJECT_PROP_VALUE: u16 = 0x9803u16
+pub const OP_SET_OBJECT_PROP_VALUE: u16 = 0x9804u16
+pub const OP_GET_OBJECT_PROP_LIST: u16 = 0x9805u16
+
+// Response codes
+pub const RESP_OK: u16 = 0x2001u16
+pub const RESP_GENERAL_ERROR: u16 = 0x2002u16
+pub const RESP_SESSION_NOT_OPEN: u16 = 0x2003u16
+pub const RESP_INVALID_TRANSACTION_ID: u16 = 0x2004u16
+pub const RESP_OPERATION_NOT_SUPPORTED: u16 = 0x2005u16
+pub const RESP_PARAMETER_NOT_SUPPORTED: u16 = 0x2006u16
+pub const RESP_INCOMPLETE_TRANSFER: u16 = 0x2007u16
+pub const RESP_INVALID_STORAGE_ID: u16 = 0x2008u16
+pub const RESP_INVALID_OBJECT_HANDLE: u16 = 0x2009u16
+pub const RESP_STORE_FULL: u16 = 0x200Cu16
+pub const RESP_OBJECT_WRITE_PROTECTED: u16 = 0x200Du16
+pub const RESP_STORE_READ_ONLY: u16 = 0x200Eu16
+pub const RESP_ACCESS_DENIED: u16 = 0x200Fu16
+pub const RESP_NO_THUMBNAIL_PRESENT: u16 = 0x2010u16
+pub const RESP_PARTIAL_DELETION: u16 = 0x2012u16
+pub const RESP_STORE_NOT_AVAILABLE: u16 = 0x2013u16
+pub const RESP_SPEC_BY_FORMAT_UNSUPPORTED: u16 = 0x2014u16
+pub const RESP_NO_VALID_OBJECT_INFO: u16 = 0x2015u16
+pub const RESP_DEVICE_BUSY: u16 = 0x2019u16
+pub const RESP_INVALID_PARENT_OBJECT: u16 = 0x201Au16
+pub const RESP_INVALID_PARAMETER: u16 = 0x201Du16
+pub const RESP_SESSION_ALREADY_OPEN: u16 = 0x201Eu16
+pub const RESP_TRANSACTION_CANCELLED: u16 = 0x201Fu16
+pub const RESP_INVALID_OBJECT_PROP_CODE: u16 = 0xA801u16
+pub const RESP_OBJECT_PROP_NOT_SUPPORTED: u16 = 0xA80Au16
+
+// Object format codes
+pub const FMT_UNDEFINED: u16 = 0x3000u16
+pub const FMT_ASSOCIATION: u16 = 0x3001u16
+pub const FMT_TEXT: u16 = 0x3004u16
+pub const FMT_HTML: u16 = 0x3005u16
+pub const FMT_WAV: u16 = 0x3008u16
+pub const FMT_MP3: u16 = 0x3009u16
+pub const FMT_AVI: u16 = 0x300Au16
+pub const FMT_MPEG: u16 = 0x300Bu16
+pub const FMT_EXIF_JPEG: u16 = 0x3801u16
+pub const FMT_BMP: u16 = 0x3804u16
+pub const FMT_GIF: u16 = 0x3807u16
+pub const FMT_JFIF: u16 = 0x3808u16
+pub const FMT_PNG: u16 = 0x380Bu16
+pub const FMT_TIFF: u16 = 0x380Du16
+pub const FMT_HEIF: u16 = 0x3812u16
+pub const FMT_WEBP: u16 = 0x3814u16
+pub const FMT_OGG: u16 = 0xB902u16
+pub const FMT_AAC: u16 = 0xB903u16
+pub const FMT_FLAC: u16 = 0xB906u16
+pub const FMT_MP4: u16 = 0xB982u16
+pub const FMT_3GP: u16 = 0xB984u16
+pub const FMT_MKV: u16 = 0xB985u16
+pub const FMT_PDF: u16 = 0xBA82u16
+
+// Object property codes (MTP 1.1)
+pub const PROP_STORAGE_ID: u16 = 0xDC01u16
+pub const PROP_OBJECT_FORMAT: u16 = 0xDC02u16
+pub const PROP_PROTECTION_STATUS: u16 = 0xDC03u16
+pub const PROP_OBJECT_SIZE: u16 = 0xDC04u16
+pub const PROP_OBJECT_FILE_NAME: u16 = 0xDC07u16
+pub const PROP_DATE_CREATED: u16 = 0xDC08u16
+pub const PROP_DATE_MODIFIED: u16 = 0xDC09u16
+pub const PROP_PARENT_OBJECT: u16 = 0xDC0Bu16
+pub const PROP_PERSISTENT_UID: u16 = 0xDC41u16
+pub const PROP_NAME: u16 = 0xDC44u16
+pub const PROP_WIDTH: u16 = 0xDC87u16
+pub const PROP_HEIGHT: u16 = 0xDC88u16
+pub const PROP_DURATION: u16 = 0xDC89u16
+
+// MTP data type codes
+pub const DT_UINT8: u16 = 0x0002u16
+pub const DT_UINT16: u16 = 0x0004u16
+pub const DT_UINT32: u16 = 0x0006u16
+pub const DT_UINT64: u16 = 0x0008u16
+pub const DT_UINT128: u16 = 0x000Au16
+pub const DT_STR: u16 = 0xFFFFu16
+
+// Association types
+pub const ASSOC_GENERIC_FOLDER: u16 = 0x0001u16
+
+/// Human-readable name for a PTP/MTP response code.
+pub fn response_name(code: u16) -> str {
+    match code {
+        0x2001u16 => "OK"
+        0x2002u16 => "General Error"
+        0x2003u16 => "Session Not Open"
+        0x2004u16 => "Invalid Transaction ID"
+        0x2005u16 => "Operation Not Supported"
+        0x2006u16 => "Parameter Not Supported"
+        0x2007u16 => "Incomplete Transfer"
+        0x2008u16 => "Invalid Storage ID"
+        0x2009u16 => "Invalid Object Handle"
+        0x200Cu16 => "Storage Full"
+        0x200Du16 => "Object Write Protected"
+        0x200Eu16 => "Storage Read Only"
+        0x200Fu16 => "Access Denied"
+        0x2010u16 => "No Thumbnail Present"
+        0x2012u16 => "Partial Deletion"
+        0x2013u16 => "Storage Not Available"
+        0x2014u16 => "Format Specification Unsupported"
+        0x2015u16 => "No Valid Object Info"
+        0x2019u16 => "Device Busy"
+        0x201Au16 => "Invalid Parent Object"
+        0x201Du16 => "Invalid Parameter"
+        0x201Eu16 => "Session Already Open"
+        0x201Fu16 => "Transaction Cancelled"
+        0xA801u16 => "Invalid Object Property Code"
+        0xA80Au16 => "Object Property Not Supported"
+        _ => "MTP Response 0x${code}"
+    }
+}
+
+/// Returns true if `fmt` is an image format.
+pub fn is_image_format(fmt: u16) -> bool {
+    fmt == FMT_EXIF_JPEG || fmt == FMT_JFIF || fmt == FMT_PNG || fmt == FMT_GIF
+        || fmt == FMT_BMP || fmt == FMT_TIFF || fmt == FMT_HEIF || fmt == FMT_WEBP
+}
+
+/// Returns true if `fmt` is a video format.
+pub fn is_video_format(fmt: u16) -> bool {
+    fmt == FMT_MP4 || fmt == FMT_AVI || fmt == FMT_MPEG || fmt == FMT_3GP || fmt == FMT_MKV
+}
+
+/// Returns true if `fmt` is an audio format.
+pub fn is_audio_format(fmt: u16) -> bool {
+    fmt == FMT_MP3 || fmt == FMT_WAV || fmt == FMT_OGG || fmt == FMT_AAC || fmt == FMT_FLAC
+}
+
+/// Human-readable file kind label for an MTP object format code.
+pub fn format_label(fmt: u16) -> str {
+    match fmt {
+        0x3001u16 => "Folder"
+        0x3801u16 | 0x3808u16 => "JPEG Image"
+        0x380Bu16 => "PNG Image"
+        0x3814u16 => "WebP Image"
+        0x3812u16 => "HEIF Image"
+        0x3807u16 => "GIF Image"
+        0x3804u16 => "BMP Image"
+        0x380Du16 => "TIFF Image"
+        0xB982u16 => "MP4 Video"
+        0xB985u16 => "MKV Video"
+        0xB984u16 => "3GP Video"
+        0x300Au16 => "AVI Video"
+        0x300Bu16 => "MPEG Video"
+        0x3009u16 => "MP3 Audio"
+        0x3008u16 => "WAV Audio"
+        0xB906u16 => "FLAC Audio"
+        0xB902u16 => "OGG Audio"
+        0xB903u16 => "AAC Audio"
+        0xBA82u16 => "PDF Document"
+        0x3004u16 => "Text File"
+        0x3005u16 => "HTML Document"
+        _ => "File"
+    }
+}
+
+/// Infers an MTP object format code from a filename's ASCII extension.
+pub fn format_from_filename(name: str) -> u16 {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return FMT_EXIF_JPEG }
+    if lower.ends_with(".png") { return FMT_PNG }
+    if lower.ends_with(".webp") { return FMT_WEBP }
+    if lower.ends_with(".heic") || lower.ends_with(".heif") { return FMT_HEIF }
+    if lower.ends_with(".gif") { return FMT_GIF }
+    if lower.ends_with(".bmp") { return FMT_BMP }
+    if lower.ends_with(".tif") || lower.ends_with(".tiff") { return FMT_TIFF }
+    if lower.ends_with(".mp4") || lower.ends_with(".m4v") || lower.ends_with(".mov") { return FMT_MP4 }
+    if lower.ends_with(".mkv") { return FMT_MKV }
+    if lower.ends_with(".avi") { return FMT_AVI }
+    if lower.ends_with(".3gp") { return FMT_3GP }
+    if lower.ends_with(".mp3") { return FMT_MP3 }
+    if lower.ends_with(".wav") { return FMT_WAV }
+    if lower.ends_with(".flac") { return FMT_FLAC }
+    if lower.ends_with(".ogg") || lower.ends_with(".opus") { return FMT_OGG }
+    if lower.ends_with(".aac") || lower.ends_with(".m4a") { return FMT_AAC }
+    if lower.ends_with(".pdf") { return FMT_PDF }
+    if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".json") { return FMT_TEXT }
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return FMT_HTML }
+    FMT_UNDEFINED
+}

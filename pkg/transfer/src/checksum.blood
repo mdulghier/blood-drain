@@ -1,0 +1,81 @@
+/// Streaming IEEE CRC-32 + 64-bit FNV-1a dual content verifier for atomic transfers.
+namespace transfer
+
+@derive(Copy, Eq, Show)
+pub struct Digest {
+    pub crc32: u32
+    pub fnv64: u64
+    pub bytes: u64
+}
+
+@derive(Copy)
+pub struct Hasher {
+    priv crc: u32 = 0xFFFFFFFFu32
+    priv fnv: u64 = 0xCBF29CE484222325u64
+    priv bytes: u64 = 0u64
+}
+
+pub fn Hasher.new() -> Hasher { Hasher {} }
+
+/// Feeds `chunk` incrementally into both IEEE CRC-32 and FNV-1a 64-bit accumulators.
+@overflow(wrap)
+pub fn Hasher.update(mut h: Hasher, chunk: [u8]) {
+    let crc = h.crc
+    let fnv = h.fnv
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        // FNV-1a 64-bit
+        fnv = (fnv ^ b.to_u64()) * 0x100000001B3u64
+        // IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320)
+        crc = crc ^ b.to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    h.crc = crc
+    h.fnv = fnv
+    h.bytes += chunk.len()
+}
+
+pub fn Hasher.finish(h: Hasher) -> Digest {
+    Digest {
+        crc32: h.crc ^ 0xFFFFFFFFu32
+        fnv64: h.fnv
+        bytes: h.bytes
+    }
+}
+
+priv fn push_hex_u32(mut out: std.bytes.Bytes, v: u32) {
+    let hex = "0123456789abcdef"
+    let shift: u32 = 28u32
+    for _ in 0..8u64 {
+        let nibble = ((v >> shift) & 0xFu32).to_u64()
+        out.push_byte(hex.byte(nibble))
+        if shift >= 4u32 { shift -= 4u32 }
+    }
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    push_hex_u32(mut out, (v >> 32u64).to_u32())
+    push_hex_u32(mut out, (v & 0xFFFFFFFFu64).to_u32())
+}
+
+/// Formats `Digest` as `"<8-hex-crc32>:<16-hex-fnv64>"`.
+pub fn Digest.to_hex(d: Digest) -> str {
+    let out = std.bytes.Bytes.with_capacity(25u64)
+    push_hex_u32(mut out, d.crc32)
+    out.push_byte(':')
+    push_hex_u64(mut out, d.fnv64)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Computes `Digest` over a whole byte slice.
+pub fn digest_bytes(data: [u8]) -> Digest {
+    let h = Hasher.new()
+    h.update(data)
+    h.finish()
+}

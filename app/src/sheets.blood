@@ -1,0 +1,335 @@
+/// Sheets over the window. The Drain sheet is one place that moves from review, to draining, to
+/// the receipt, so the user never has to look for what happened.
+namespace blood_drain
+
+pub fn name_field_id() -> ui.Id {
+    ui.key("root").child("sheet").child("center").child("card").child("name")
+}
+
+/// Rough USB throughput for an estimate before any bytes have moved.
+priv const TYPICAL_BPS: u64 = 45000000u64
+
+priv fn sheet(mut v: ui.View<Msg>, width: f32, pad: f32, p: Palette, move on_close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim), fade_enter: true, fade_exit: true, transition: .Curve(motion.SWIFT.enter) })
+    v.stack("sheet", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.key(.Escape, ui.Mods {}, on_close.clone())
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(move on_close)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let card = v.style(ui.Style { pad: ui.Insets.all(pad), blocks_input: true, clip_children: pad == 0.0, corners: if pad == 0.0 { .Rounded } else { .Squircle }, enter_dy: 10.0, transition: .Curve(motion.SNAP.enter), ..floating(p, 16.0) })
+            v.col("card", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 14.0, style: card }) { mut v =>
+                v.describe_dialog()
+                body(mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_sheets(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    match s.modal {
+        .None => {}
+        .DrainReview => sheet(mut v, 640.0, 0.0, p, .CloseModal) { mut v => drain_sheet(s, p, mut v) }
+        .BackupSync => sheet(mut v, 500.0, 24.0, p, .CloseModal) { mut v => backup_sheet(s, p, mut v) }
+        .FreeSpaceConfirm => {
+            let (count, bytes) = match s.receipt { .Some(r) => (r.verified.len(), r.total_bytes_copied), .None => (0u64, 0u64) }
+            sheet(mut v, 400.0, 22.0, p, .CloseModal) { mut v =>
+                sheet_text(mut v, "Free up ${transfer.format_bytes(bytes)} on the phone?", "This deletes ${plural(count, "original")} from the phone. Each Mac copy is read back and checked first, and a file stays if anything about it has changed.", p)
+                sheet_actions(mut v, "Keep originals", "Delete originals", true, p, .CloseModal, .ConfirmFreeSpace)
+            }
+        }
+        .DeleteConfirm { handles } => {
+            sheet(mut v, 400.0, 22.0, p, .CloseModal) { mut v =>
+                sheet_text(mut v, "Delete ${plural(handles.len(), "item")} from the phone?", "Phones have no Trash over USB, so this cannot be undone. Copies on your Mac are not touched.", p)
+                sheet_actions(mut v, "Cancel", "Delete", true, p, .CloseModal, .SubmitModal)
+            }
+        }
+        .NewFolder => name_sheet(s, "New folder", "Create", p, mut v)
+        .Rename { .. } => name_sheet(s, "Rename", "Rename", p, mut v)
+        .FaultLab => sheet(mut v, 420.0, 22.0, p, .CloseModal) { mut v =>
+            sheet_text(mut v, "Simulate USB faults", "The demo phone speaks the real protocol, so these run the same recovery code as a flaky cable.", p)
+            v.col("faults", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                fault_row(mut v, "cut", "Unplug partway through a Drain", s.fault_disconnect_mid, p, .ToggleFaultDisconnect)
+                fault_row(mut v, "split", "Split packet headers", s.fault_split_headers, p, .ToggleFaultSplitHeaders)
+                fault_row(mut v, "props", "Refuse the fast file listing", s.fault_no_prop_list, p, .ToggleFaultNoPropList)
+            }
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                v.key(.Enter, ui.Mods {}, .CloseModal)
+                push_button(mut v, "done", "Done", "", ["⏎"], .Strong, p, p.raised, .CloseModal)
+            }
+        }
+    }
+}
+
+priv fn sheet_text(mut v: ui.View<Msg>, title: str, body: str, p: Palette) {
+    v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        let head = ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text)
+        let text = v.style(ui.Style { font: ui.Font { line_height: 19.0, ..ui.Font.sized(13.0, ui.FACE_REGULAR) }, color: .Some(p.text2) })
+        v.text_box("title", title, .Fill, .Hug, head)
+        v.describe_heading()
+        if !body.is_empty() { v.text_box("body", body, .Fill, .Hug, text) }
+    }
+}
+
+/// Destructive sheets leave Return unbound, so a stray keypress never deletes anything.
+priv fn sheet_actions(mut v: ui.View<Msg>, no: str, yes: str, danger: bool, p: Palette, move cancel: Msg, move confirm: Msg) {
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End, align: .Center, gap: 8.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+        push_button(mut v, "no", no, "", ["esc"], .Ghost, p, p.raised, move cancel)
+        if !danger { v.key(.Enter, ui.Mods {}, confirm.clone()) }
+        let enter: Vec<str> = if danger { [] } else { ["⏎"] }
+        push_button(mut v, "yes", yes, "", enter.view_of(), if danger { .Danger } else { .Strong }, p, p.raised, move confirm)
+    }
+}
+
+priv fn name_sheet(s: AppState, title: str, action: str, p: Palette, mut v: ui.View<Msg>) {
+    sheet(mut v, 380.0, 22.0, p, .CloseModal) { mut v =>
+        sheet_text(mut v, title, "", p)
+        let fill = p.tint(p.raised, 0.06)
+        let field = v.style(ui.Style {
+            bg: .Some(fill), border: .Some(p.tint(p.raised, 0.14)), pressed_border: .Some(p.accent), border_w: 1.0
+            radius: 8.0, corners: .Squircle, font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+            color: .Some(p.text), caret_ink: .Some(p.accent_text), pad: ui.Insets.xy(11.0, 8.0)
+        })
+        v.field("name", "Name", s.modal_input, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field }, { move next => .ModalInputChanged { value: next } })
+        v.on_key(.Enter, ui.Mods {}, .SubmitModal)
+        sheet_actions(mut v, "Cancel", action, false, p, .CloseModal, .SubmitModal)
+    }
+}
+
+priv fn fault_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Palette, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center }) { mut v =>
+        let text = ink(mut v, 13.0, ui.FACE_REGULAR, p.text)
+        v.text("label", label, text)
+        v.space()
+        toggle(mut v, "switch", label, on, p, p.raised, move msg)
+    }
+}
+
+// Drain
+
+priv fn drain_sheet(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let running = s.progress.active
+    let finished = !running && s.receipt.is_some()
+    let k = progress_fraction(s)
+    let good = match s.receipt { .Some(r) => receipt_words(r).0, .None => true }
+    v.row("columns", ui.Box { w: .Fill, h: .Fixed { pt: 388.0 } }) { mut v =>
+        let side = if p.dark { p.tint(p.base, 0.02) } else { hex(0xF4F4F6u32) }
+        let pane = v.style(ui.Style { bg: .Some(side), radii: .Some(ui.CornerRadii { tl: 15.0, tr: 0.0, br: 0.0, bl: 15.0 }) })
+        v.col("glass", ui.Box { w: .Fixed { pt: 212.0 }, h: .Fill, align: .Center, justify: .Center, gap: 20.0, style: pane }) { mut v =>
+            // Nearly full while waiting, so the surface shows. It falls as files land.
+            let target = if finished && good { 0.0 } else if running || finished { 0.86 * (1.0 - k) } else if s.drain_plan.items.is_empty() { 0.0 } else { 0.86 }
+            let level = v.spring("drain_level", target, motion.DRIFT)
+            draw_vessel(mut v, "vessel", 116.0, 238.0, level, running, .None, p, side)
+        }
+        v.col("words", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 28.0, top: 26.0, right: 24.0, bottom: 22.0 } }) { mut v =>
+            if running { drain_running(s, k, p, mut v) }
+            else if s.receipt is .Some(r) { drain_done(s, r, p, mut v) }
+            else { drain_review(s, p, mut v) }
+        }
+    }
+}
+
+priv fn drain_title(mut v: ui.View<Msg>, eyebrow: str, big: str, detail: str, p: Palette) {
+    let small = ink(mut v, 13.0, ui.FACE_MEDIUM, p.text2)
+    let head = v.style(ui.Style { font: figures(30.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let body = v.style(ui.Style { font: ui.Font { line_height: 19.0, ..figures(13.0, ui.FACE_REGULAR) }, color: .Some(p.text2) })
+    v.col("title", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("eyebrow", eyebrow, small)
+        v.text_box("big", big, .Fill, .Hug, head)
+        v.describe_heading()
+        v.text_box("detail", detail, .Fill, .Hug, body)
+    }
+}
+
+priv fn device_name(s: AppState) -> str {
+    match s.conn { .Connected { model, .. } => model.clone(), _ => "your phone" }
+}
+
+priv fn drain_review(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let plan = s.drain_plan
+    let n = plan.total_new()
+    if n == 0u64 {
+        drain_title(mut v, device_name(s), "Your Mac has everything", "New photos, videos and downloads will be ready to drain here.", p)
+        v.space()
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+            v.key(.Enter, ui.Mods {}, .CloseModal)
+            push_button(mut v, "done", "Done", "", ["⏎"], .Strong, p, p.raised, .CloseModal)
+        }
+        return
+    }
+    let skipped = if plan.skipped_imported > 0u64 { " ${plan.skipped_imported} more already on your Mac." } else { "" }
+    drain_title(mut v, device_name(s), plural(n, "new file"), "${transfer.format_bytes(plan.total_bytes)}, ${eta_words(plan.total_bytes, TYPICAL_BPS)}.${skipped}", p)
+    v.spacer("a", .Fill, .Fixed { pt: 20.0 })
+
+    let names: [str; 4] = ["Photos", "Videos", "Screenshots", "Downloads"]
+    let counts: [u64; 4] = [plan.new_photos, plan.new_videos, plan.new_screenshots, plan.new_downloads]
+    let tints: [ui.Color; 4] = [p.photo, p.video, p.shot, p.file]
+    v.row("split", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, gap: 3.0 }) { mut v =>
+        let kinds = 0u64
+        for i in 0..4u64 { if counts[i] > 0u64 { kinds += 1u64 } }
+        let room = 376.0 - 3.0 * (kinds - 1u64).to_f32()
+        for i in 0..4u64 {
+            if counts[i] == 0u64 { continue }
+            let part = v.style(ui.Style { bg: .Some(tints[i]), corners: .Capsule })
+            v.rect(names[i], ui.Box { w: .Fixed { pt: std.num.max<f32>(room * counts[i].to_f32() / n.to_f32(), 6.0) }, h: .Fill, style: part })
+        }
+    }
+    v.decorative()
+    v.row("legend", ui.Box { w: .Fill, h: .Hug, gap: 16.0, pad: ui.Insets { top: 10.0 } }) { mut v =>
+        for i in 0..4u64 {
+            if counts[i] == 0u64 { continue }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                dot(mut v, "dot", tints[i], 6.0)
+                let text = v.style(ui.Style { font: figures(12.0, ui.FACE_REGULAR), color: .Some(p.text2) })
+                v.text("text", "${counts[i]} ${std.text.ascii_lower_str(names[i])}", text)
+            }
+        }
+    }
+    v.spacer("b", .Fill, .Fixed { pt: 18.0 })
+    hairline(mut v, "rule_a", p, p.raised)
+    setting_row(mut v, "dest", "Save to", short_mac_path(s.dest_dir), p) { mut v =>
+        push_button(mut v, "change", "Change…", "", [], .Quiet, p, p.raised, .PickDestFolder)
+    }
+    hairline(mut v, "rule_b", p, p.raised)
+    setting_row(mut v, "dates", "Sort into folders by month", if s.organize_by_date { "2026/12/…" } else { "All in one folder" }, p) { mut v =>
+        toggle(mut v, "switch", "Sort into folders by month", s.organize_by_date, p, p.raised, .ToggleOrganizeByDate)
+    }
+    v.space()
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        let note = ink(mut v, 12.0, ui.FACE_REGULAR, p.text3)
+        v.text_box("note", "Originals stay on the phone.", .Fill, .Hug, note)
+        push_button(mut v, "cancel", "Cancel", "", ["esc"], .Ghost, p, p.raised, .CloseModal)
+        v.key(.Enter, ui.Mods {}, .StartDrain)
+        push_button(mut v, "go", "Drain", "", ["⏎"], .Flow, p, p.raised, .StartDrain)
+    }
+}
+
+priv fn setting_row(mut v: ui.View<Msg>, key: str, label: str, value: str, p: Palette, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 12.0 }) { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            let name = ink(mut v, 13.0, ui.FACE_REGULAR, p.text)
+            let sub = ink(mut v, 12.0, ui.FACE_REGULAR, p.text2)
+            v.text("label", label, name)
+            v.text_box("value", value, .Fill, .Fixed { pt: 16.0 }, sub)
+        }
+        control(mut v)
+    }
+}
+
+priv fn drain_running(s: AppState, k: f32, p: Palette, mut v: ui.View<Msg>) {
+    let g = s.progress
+    let at = std.num.min<u64>(g.file_index + 1u64, g.total_files)
+    let verb = if g.is_upload { "Sending to" } else { "Draining" }
+    let small = ink(mut v, 13.0, ui.FACE_MEDIUM, p.text2)
+    v.text("eyebrow", "${verb} ${device_name(s)}", small)
+    big_percent(mut v, (v.spring("percent", k, motion.REFLOW) * 100.0).to_u64(), p)
+    let line = v.style(ui.Style { font: figures(13.0, ui.FACE_REGULAR), color: .Some(p.text2) })
+    v.text("files", "${at} of ${g.total_files} files, ${transfer.format_bytes(g.total_bytes)} of ${transfer.format_bytes(g.grand_total)}", line)
+    v.spacer("a", .Fill, .Fixed { pt: 26.0 })
+    draw_throughput(mut v, "trace", s.speed_samples.view_of(), 376.0, 72.0, p)
+    v.row("rate", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 10.0 } }) { mut v =>
+        let left = g.grand_total - std.num.min<u64>(g.grand_total, g.total_bytes)
+        v.text("speed", if g.speed_bps == 0u64 { "Starting…" } else { transfer.format_speed(g.speed_bps) }, line)
+        v.space()
+        if g.speed_bps > 0u64 { v.text("eta", "${eta_words(left, g.speed_bps)} left", line) }
+    }
+    v.space()
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        filename_line(mut v, "file", last_path_part(g.current_file), 196.0, ui.Font.sized(12.0, ui.FACE_REGULAR), p.text3)
+        v.space()
+        push_button(mut v, "stop", "Stop", "", [], .Ghost, p, p.raised, .CancelTransfer)
+        push_button(mut v, "hide", "Hide", "", ["esc"], .Quiet, p, p.raised, .CloseModal)
+    }
+}
+
+/// Every digit gets the same width, so the number does not shiver as it climbs.
+priv fn big_percent(mut v: ui.View<Msg>, value: u64, p: Palette) {
+    let font = ui.Font.sized(56.0, ui.FACE_SEMIBOLD)
+    let cell = v.measure_text("0", font)
+    let digit = v.style(ui.Style { font: ui.Font.aligned(56.0, ui.FACE_SEMIBOLD, .Center), color: .Some(p.text) })
+    let sign = v.style(ui.Style { font, color: .Some(p.text) })
+    v.row("percent", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: -2.0 } }) { mut v =>
+        let shown = "${value}"
+        for i in 0..shown.len() {
+            let one: view str = shown[i..(i + 1u64)]
+            v.text_box("d_${shown.len() - i}", one.to_owned(), .Fixed { pt: cell + 1.0 }, .Hug, digit)
+        }
+        v.text("sign", "%", sign)
+    }
+    v.describe_label("${value} percent")
+    v.describe_live_polite()
+}
+
+priv fn drain_done(s: AppState, r: transfer.TransferReceipt, p: Palette, mut v: ui.View<Msg>) {
+    let (good, title, detail) = receipt_words(r)
+    v.system_symbol("mark", if good { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 34.0, 28.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: if good { p.ok } else { p.warn } })
+    v.decorative()
+    v.spacer("a", .Fill, .Fixed { pt: 12.0 })
+    drain_title(mut v, if good { "Drained" } else { "Not finished" }, title, detail, p)
+    v.spacer("b", .Fill, .Fixed { pt: 18.0 })
+    let target = receipt_target(r)
+    if !target.is_empty() && r.copied_count > 0u64 {
+        hairline(mut v, "rule_a", p, p.raised)
+        setting_row(mut v, "where", "Saved to", short_mac_path(r.dest_dir), p) { mut v =>
+            push_button(mut v, "finder", "Show in Finder", "", [], .Quiet, p, p.raised, .RevealPathInFinder { path: target.clone() })
+        }
+    }
+    if can_free_space(s, r) {
+        hairline(mut v, "rule_b", p, p.raised)
+        setting_row(mut v, "free", "Originals are still on the phone", "Delete them to free up ${transfer.format_bytes(r.total_bytes_copied)}", p) { mut v =>
+            push_button(mut v, "delete", "Free up space…", "", [], .Quiet, p, p.raised, .OpenFreeSpaceConfirm)
+        }
+    }
+    v.space()
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }) { mut v =>
+        if r.disconnected && r.device_serial.starts_with("DEMO-") {
+            push_button(mut v, "again", "Reconnect", "", [], .Quiet, p, p.raised, .ReconnectDemo)
+        }
+        v.key(.Enter, ui.Mods {}, .FinishDrain)
+        push_button(mut v, "done", "Done", "", ["⏎"], .Strong, p, p.raised, .FinishDrain)
+    }
+}
+
+// Folder backup
+
+priv fn backup_sheet(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let pending = match s.sync_plan { .Some(plan) => plan.pending_count(), .None => 0u64 }
+    let (big, detail) = if s.sync_scanning {
+        ("Checking for changes…", "Comparing the phone’s folders with the backup on your Mac.")
+    } else if s.sync_plan is .Some(plan) {
+        if pending > 0u64 {
+            ("${plural(pending, "file")} to back up", "${plan.new_files} new and ${plan.updated_files} changed, ${transfer.format_bytes(plan.total_copy_bytes)}, ${eta_words(plan.total_copy_bytes, TYPICAL_BPS)}. ${plan.unchanged_count} already match.")
+        } else {
+            ("Backup is up to date", "${plural(plan.unchanged_count, "file")} match, ${transfer.format_bytes(plan.unchanged_bytes)}.")
+        }
+    } else {
+        ("Back up the phone’s folders", "Keeps a copy of the phone’s folders on your Mac and only copies what changed.")
+    }
+    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        drain_title(mut v, "Folder backup", big, detail, p)
+        if s.sync_scanning { ui.kit.spinner(mut v, "spin", 16.0, p.text3) }
+    }
+    v.col("settings", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        hairline(mut v, "rule_a", p, p.raised)
+        setting_row(mut v, "dest", "Back up to", short_mac_path(s.backup_dir), p) { mut v =>
+            icon_button(mut v, "finder", "Show backup in Finder", "arrow.up.forward.square", false, p, p.raised, .RevealBackupInFinder)
+            push_button(mut v, "change", "Change…", "", [], .Quiet, p, p.raised, .PickBackupFolder)
+        }
+        hairline(mut v, "rule_b", p, p.raised)
+        setting_row(mut v, "scope", "Photos and videos only", if s.backup_scope == .MediaOnly { "Other folders are left out" } else { "Every folder is included" }, p) { mut v =>
+            toggle(mut v, "switch", "Photos and videos only", s.backup_scope == .MediaOnly, p, p.raised, .SetBackupScope { scope: if s.backup_scope == .MediaOnly { .AllUserFolders } else { .MediaOnly } })
+        }
+    }
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        let note = ink(mut v, 12.0, ui.FACE_REGULAR, p.text3)
+        v.text_box("note", "Never deletes anything.", .Fill, .Hug, note)
+        if !s.sync_scanning { push_button(mut v, "rescan", "Check again", "", [], .Ghost, p, p.raised, .RescanBackup) }
+        if pending > 0u64 && !s.sync_scanning && !s.progress.active {
+            v.key(.Enter, ui.Mods {}, .StartBackup)
+            push_button(mut v, "go", "Back up", "", ["⏎"], .Flow, p, p.raised, .StartBackup)
+        } else {
+            push_button(mut v, "close", "Close", "", ["esc"], .Quiet, p, p.raised, .CloseModal)
+        }
+    }
+}

@@ -1,5 +1,61 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# blood-drain
+# Blood Drain
 
-Created in [T3 Code](https://t3.codes).
+A native macOS application for transferring files between a USB-connected Android device and a Mac — implemented in **100% pure Blood** (`v0.0.26`, zero custom C/Objective-C source files).
+
+## Highlights
+
+- **Pure-Blood PTP/MTP 1.1 Stack** (`pkg/ptp`, `pkg/mtp`) — Full USB Bulk-Only container framing, UTF-16LE surrogate-pair codec, 64-bit `ObjectSize` (`0xDC04`) + `0xFFFFFFFF` sentinel streaming for 4 GiB+ videos, explicit macOS outbound ZLP handling, split 12-byte header support, stall recovery (`ClearHalt`), and `GetObjectPropList` with automatic fallback to `GetObjectHandles` + `GetObjectInfo`.
+- **Pure-Blood `libusb-1.0` Transport** (`pkg/usb`) — Direct `shareable extern service` bindings to `libusb-1.0` with zero custom `.c` files. Dynamically discovers MTP Still Image (`06/01/01`), named MTP, and MS OS Descriptor (`MSFT100`) interfaces, and detects Charging-only or `ptpcamerad`/Image Capture contention.
+- **Trust-First Atomic Transfers & Import Journal** (`pkg/transfer`) — Streams through exclusive `.blood-drain-*.part` temporary files (`OpenHow.CreateNew`), computes incremental IEEE CRC-32 + FNV-1a digests, flushes/checks close before atomic rename, persists a per-device JSON import journal, and only frees space on the phone after re-hashing the Mac copy and revalidating remote metadata (hard-refusing reserved handle `0xFFFFFFFF`).
+- **Native Metal GPU UI** (`app`) — Built with Blood's first-party `ui`, `ui.app`, `ui.desktop`, `motion`, `image`, and `fuzzy` packages:
+  - One action bar along the bottom that always offers the next step: drain what is new, copy the selection, follow a transfer, or act on its receipt
+  - A Drain sheet that carries one job from review, through live progress, to the receipt, with the phone drawn as a glass that empties as files land
+  - `⌘K` palette for every action and every file, with fuzzy matching; arrow keys, `⇧` to extend, `Return` for the main action, `Space` for details, `⌘1`–`⌘7` for the library, Finder-style clicks and context menus
+  - Justified photo grid grouped by day or month, and a list view. Both declare only the rows near the viewport, load thumbnails as you scroll, and release distant ones
+  - Dark and light appearance over native window glass, plus macOS pickers, Finder reveal, dock progress badge and notifications
+- **Interactive Demo Phone & Fault-Injection Lab** (`pkg/demo`) — Wire-level virtual Pixel 10 Pro responder speaking real binary PTP/MTP containers so you can test the full UX (including simulated mid-transfer USB disconnects and resume) even without a physical Android device attached.
+
+## Prerequisites (macOS arm64)
+
+- [Blood](https://github.com/anomalyco/blood) `v0.0.26`
+- `libusb` (`brew install libusb`)
+- Xcode Command Line Tools 16.3+
+
+## Build & Run
+
+```sh
+blood check
+blood test
+blood build blood_drain.main -o ./blood-drain
+
+# Launch with live USB auto-detection (plus "Try Demo Phone" button)
+./blood-drain
+
+# Launch directly into Demo Phone mode
+./blood-drain --demo
+
+# Render a Retina 2x offscreen Metal screenshot (see --help for every screen)
+./blood-drain --headless-render shot.png --screen grid --size 1140x740 --light
+```
+
+## Releases & Updates
+
+Every push to `main` runs the tests, builds the app and publishes it as GitHub release `v1.0.<run>` (`.github/workflows/release.yml`). Installed releases check for a newer one shortly after launch and every six hours. They download it in the background and swap it in when the app quits, or right away through "Restart to update".
+
+- Each release has a `latest.json` signed with the `UPDATE_PRIVATE_KEY` repository secret. The app checks it against `release/update-public.pem`, which ships inside the bundle. **If that key is lost, installed apps can no longer update** and have to be downloaded again.
+- The app reads releases without signing in, so the repository has to be public.
+- Bundles made with `scripts/bundle-macos.sh` never update themselves.
+- Releases are not notarized. After the first download, allow the app under System Settings > Privacy & Security, and move it to Applications. Updates do not ask again.
+
+## Workspace Layout
+
+```text
+pkg/ptp/       PTP/MTP 1.1 binary containers, UTF-16LE, framing, BulkPipe service
+pkg/usb/       Pure-Blood libusb-1.0 FFI, Android/MTP discovery, UsbPipe layer
+pkg/mtp/       MTP 1.1 session, capability negotiation, datasets, streaming ops
+pkg/demo/      Wire-level virtual Android responder, procedural JPEG thumbs, fault lab
+pkg/transfer/  Atomic exclusive-temp transfers, CRC32+FNV64 verification, JSON journal
+app/           Native macOS Metal GUI, dedicated USB worker thread, ui.desktop hooks
+```

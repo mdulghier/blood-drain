@@ -1,0 +1,163 @@
+/// Every action in one list, for the `⌘K` palette. A command that cannot run right now is left
+/// out instead of being shown disabled.
+namespace blood_drain
+
+@derive(Eq, Show)
+pub struct PaletteRow {
+    pub group: str
+    pub title: str
+    pub detail: str = ""
+    pub icon: str
+    pub caps: Vec<str> = []
+    pub msg: Msg
+    /// Set when the row is a file, so it can show its thumbnail.
+    pub handle: Option<u32> = .None
+}
+
+priv const FILE_MATCHES: u64 = 8u64
+
+priv fn act(title: str, icon: str, caps: [str], msg: Msg) -> PaletteRow {
+    let keys: Vec<str> = []
+    for i in 0..caps.len() { keys.push(caps[i].clone()) }
+    PaletteRow { group: "Actions", title: title.clone(), icon: icon.clone(), caps: move keys, msg: msg.clone() }
+}
+
+/// Nothing for a build that does not update itself, or while the updater is already busy.
+priv fn push_update_command(mut rows: Vec<PaletteRow>, s: AppState) {
+    match s.update {
+        .Ready { version } => {
+            if s.progress.active { return }
+            let row = act("Restart to update", "arrow.triangle.2.circlepath.circle", [], .RestartToUpdate)
+            row.detail = version.clone()
+            rows.push(move row)
+        }
+        .Idle => rows.push(act("Check for updates", "arrow.triangle.2.circlepath.circle", [], .CheckForUpdates))
+        .Off | .Checking | .Downloading { .. } => ()
+    }
+}
+
+priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
+    let rows: Vec<PaletteRow> = []
+    let .Connected { model, is_demo, .. } = s.conn else {
+        rows.push(act("Look for a phone", "arrow.clockwise", ["⌘", "R"], .ScanUsb))
+        rows.push(act("Open the demo phone", "iphone", [], .ConnectDemo))
+        rows.push(act(if s.dark { "Use light appearance" } else { "Use dark appearance" }, if s.dark { "sun.max" } else { "moon" }, ["⇧", "⌘", "L"], .ToggleTheme))
+        push_update_command(mut rows, s)
+        return rows
+    }
+    let (count, bytes) = selection_stats(s)
+    if s.progress.active {
+        rows.push(act("Stop the transfer", "stop.fill", [], .CancelTransfer))
+    } else {
+        if count > 0u64 {
+            let copy = act("Copy ${plural(count, "file")} to Mac", "arrow.down", ["⏎"], .CopySelectedToMac)
+            copy.detail = transfer.format_bytes(bytes)
+            rows.push(move copy)
+        }
+        if !s.drain_plan.items.is_empty() {
+            let drain = act("Drain ${plural(s.drain_plan.total_new(), "new file")}", "arrow.down.to.line", ["⌘", "D"], .OpenDrainModal)
+            drain.detail = transfer.format_bytes(s.drain_plan.total_bytes)
+            rows.push(move drain)
+        }
+    }
+    if count == 1u64 && s.selected.len() == 1u64 {
+        rows.push(act("Rename…", "pencil", [], .OpenRenameModal { handle: s.selected[0] }))
+    }
+    if !s.selected.is_empty() {
+        rows.push(act("Delete from phone…", "trash", ["⌘", "⌫"], .OpenDeleteSelected))
+    }
+    rows.push(act("Back up folders…", "arrow.triangle.2.circlepath", ["⌘", "B"], .OpenBackupModal))
+    rows.push(act("Send files to phone…", "arrow.up", ["⌘", "U"], .SendFilesToPhone))
+    if s.nav is .Storage { .. } {
+        rows.push(act("New folder…", "folder.badge.plus", ["⇧", "⌘", "N"], .OpenNewFolderModal))
+    }
+    rows.push(act("Show Mac folder in Finder", "folder", [], .RevealDestInFinder))
+    rows.push(act("Change Mac folder…", "folder.badge.gearshape", [], .PickDestFolder))
+    push_update_command(mut rows, s)
+
+    let sections = library()
+    for i in 0..7u64 {
+        rows.push(PaletteRow {
+            group: "Go to", title: sections[i].title(), icon: sections[i].icon()
+            detail: "${s.counts[i]}"
+            caps: ["⌘", "${i + 1u64}"]
+            msg: .SelectNav { section: sections[i] }
+        })
+    }
+    for i in 0..s.storages.len() {
+        let st = s.storages[i]
+        rows.push(PaletteRow {
+            group: "Go to", title: storage_title(st, i), icon: if i == 0u64 { "internaldrive" } else { "sdcard" }
+            detail: "${transfer.format_bytes(st.free_space_bytes)} free"
+            msg: .SelectNav { section: .Storage { storage_id: st.storage_id } }
+        })
+    }
+
+    let view_rows: [PaletteRow; 5] = [
+        act(if s.view_mode == .Grid { "Show as list" } else { "Show as grid" }, if s.view_mode == .Grid { "list.bullet" } else { "square.grid.2x2" }, [], .SetViewMode { mode: if s.view_mode == .Grid { .List } else { .Grid } }),
+        act(if s.inspector_open { "Hide details" } else { "Show details" }, "sidebar.right", ["Space"], .ToggleInspector),
+        act(if s.dark { "Use light appearance" } else { "Use dark appearance" }, if s.dark { "sun.max" } else { "moon" }, ["⇧", "⌘", "L"], .ToggleTheme),
+        act("Refresh files", "arrow.clockwise", ["⌘", "R"], .Refresh),
+        act("Eject ${model}", "eject", [], .DisconnectDevice),
+    ]
+    for i in 0..5u64 {
+        let row = view_rows[i].clone()
+        row.group = "View and phone"
+        rows.push(move row)
+    }
+    if is_demo {
+        let lab = act("Simulate USB faults…", "bolt.horizontal", [], .OpenFaultLab)
+        lab.group = "View and phone"
+        rows.push(move lab)
+    }
+    rows
+}
+
+/// The palette's rows for the current query: commands by match quality, then files by name.
+pub fn palette_rows(s: AppState) -> Vec<PaletteRow> {
+    let all = available_commands(s)
+    let q = s.palette_query.trim()
+    if q.is_empty() { return all }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let needle: [u8] = q
+    let scored: Vec<(i64, PaletteRow)> = []
+    for row in move all {
+        let hay: [u8] = row.title
+        if matcher.score_only(needle, hay) is .Some(score) { scored.push((score, move row)) }
+    }
+    scored.sort_by { a, b => b.0.cmp(a.0) }
+    let rows: Vec<PaletteRow> = []
+    for pair in move scored {
+        let row = pair.1.clone()
+        row.group = "Commands"
+        rows.push(move row)
+    }
+
+    let files: Vec<(i64, u64)> = []
+    for i in 0..s.catalog.len() {
+        let hay: [u8] = s.catalog[i].info.filename
+        if matcher.score_only(needle, hay) is .Some(score) { files.push((score, i)) }
+    }
+    files.sort_by { a, b => b.0.cmp(a.0) }
+    for k in 0..std.num.min<u64>(files.len(), FILE_MATCHES) {
+        let it = s.catalog[files[k].1]
+        let (sym, _) = symbol_for_object(it.info, palette(true))
+        rows.push(PaletteRow {
+            group: "Files on the phone", title: it.info.filename.clone(), icon: sym
+            detail: if it.info.size_unknown { it.folder_label.clone() } else { "${it.folder_label} · ${transfer.format_bytes(it.info.size)}" }
+            msg: .RevealItem { handle: it.info.handle }
+            handle: .Some(it.info.handle)
+        })
+    }
+    rows
+}
+
+/// "1 file", "14 files".
+pub fn plural(n: u64, noun: str) -> str {
+    if n == 1u64 { "1 ${noun}" } else { "${n} ${noun}s" }
+}
+
+pub fn storage_title(st: mtp.StorageInfo, ix: u64) -> str {
+    let full = st.display_name()
+    if ix == 0u64 && full == "Internal shared storage" { "Internal storage" } else { full }
+}

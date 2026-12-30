@@ -1,0 +1,8 @@
+.blood/
+blood-drain
+*.png
+*.part
+target/
+.DS_Store
+Blood Drain.app/
+dist/

@@ -1,0 +1,100 @@
+/// The window before a phone is ready: what to do, beside the phone waiting to be drained.
+namespace blood_drain
+
+priv fn draw_welcome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let w = v.width()
+    let h = v.height()
+    let charging = s.conn is .ChargingOnly { .. }
+    let busy = s.conn is .InterfaceBusy { .. }
+    let reading = s.loading
+    let stuck = charging || busy
+    let phone_h = std.num.min<f32>(h * 0.66, 520.0)
+    let phone_w = phone_h * 0.487
+    let phone_x = w * 0.715 - phone_w * 0.5
+    let phone_y = (h - phone_h) * 0.5 - 18.0
+
+    v.stack("welcome", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("cable_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: w * 0.715 - 20.0, top: phone_y + phone_h } }) { mut v =>
+            draw_cable(mut v, "cable", 40.0, h - phone_y - phone_h, !stuck, p)
+        }
+        v.row("phone_at", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: phone_x, top: phone_y } }) { mut v =>
+            // Colorless while the phone is there but cannot share. Ember means it can flow.
+            let tint: Option<ui.Color> = if stuck { .Some(p.tint(p.base, if p.dark { 0.30 } else { 0.22 })) } else { .None }
+            draw_vessel(mut v, "phone", phone_w, phone_h, 0.64, reading, tint, p, p.base)
+        }
+        v.col("words", ui.Box { w: .Fixed { pt: w * 0.5 }, h: .Fill, justify: .Center, pad: ui.Insets { left: std.num.max<f32>(w * 0.085, 64.0), bottom: 18.0 } }) { mut v =>
+            welcome_words(s, charging, busy, reading, p, mut v)
+        }
+        if s.update is .Ready { version } {
+            v.col("update_at", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { top: 12.0, right: 14.0 } }) { mut v =>
+                push_button(mut v, "update", "Restart to update to ${version}", "", [], .Quiet, p, p.base, .RestartToUpdate)
+            }
+        }
+        if s.receipt is .Some(_) {
+            // A cable pulled mid-transfer lands here. Say what is already safe.
+            v.col("dock", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 20.0 } }) { mut v =>
+                let card = v.style(ui.Style { pad: ui.Insets { left: 18.0, right: 10.0 }, ..floating(p, 14.0) })
+                v.row("card", ui.Box { w: .Fixed { pt: std.num.min<f32>(w - 48.0, 660.0) }, h: .Fixed { pt: 58.0 }, align: .Center, gap: 8.0, style: card }) { mut v =>
+                    draw_next_step(s, p, p.raised, false, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn welcome_words(s: AppState, charging: bool, busy: bool, reading: bool, p: Palette, mut v: ui.View<Msg>) {
+    let (title, detail) = if reading {
+        ("Opening your phone", "Keep it unlocked for a moment.")
+    } else if charging {
+        ("Your phone is only charging", "Android needs your permission before it shares files.")
+    } else if busy {
+        ("Another app has your phone", "Only one Mac app can talk to it at a time.")
+    } else if s.receipt is .Some(r) && r.disconnected {
+        ("Plug it back in", "${plural(r.remaining_count, "file")} still to copy. The rest are safe on your Mac.")
+    } else {
+        ("Plug in your phone", "Everything new on it, copied to your Mac.")
+    }
+    let head = v.style(ui.Style { font: ui.Font { line_height: 42.0, ..ui.Font.sized(36.0, ui.FACE_SEMIBOLD) }, color: .Some(p.text) })
+    let body = ink(mut v, 15.0, ui.FACE_REGULAR, p.text2)
+    v.text_box("title", title, .Fill, .Hug, head)
+    v.describe_heading()
+    v.spacer("a", .Fill, .Fixed { pt: 8.0 })
+    v.text_box("detail", detail, .Fill, .Hug, body)
+    if reading {
+        v.row("wait", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 26.0 } }) { mut v => ui.kit.spinner(mut v, "spin", 18.0, p.text3) }
+        return
+    }
+    v.spacer("b", .Fill, .Fixed { pt: 30.0 })
+    let steps: [str; 3] = if charging {
+        ["Unlock the phone and swipe down from the top", "Tap “Charging this device via USB”", "Choose “File transfer”"]
+    } else if busy {
+        ["Quit Photos, Image Capture and other phone apps", "Unplug the phone and plug it back in", "Try again"]
+    } else {
+        ["Use a USB cable that carries data", "Unlock the phone and tap the USB notification", "Choose “File transfer”"]
+    }
+    v.col("steps", ui.Box { w: .Fill, h: .Hug, gap: 13.0 }) { mut v =>
+        for i in 0..3u64 {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 13.0 }) { mut v =>
+                let number = v.style(ui.Style { font: figures(14.0, ui.FACE_MEDIUM), color: .Some(p.accent_text) })
+                let text = ink(mut v, 14.0, ui.FACE_REGULAR, p.text)
+                v.text_box("n", "${i + 1u64}", .Fixed { pt: 11.0 }, .Hug, number)
+                v.text_box("text", steps[i], .Fill, .Hug, text)
+            }
+        }
+    }
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { top: 34.0 } }) { mut v =>
+        if busy { push_button(mut v, "retry", "Try again", "", ["⌘", "R"], .Strong, p, p.base, .ScanUsb) }
+        push_button(mut v, "demo", "Try a demo phone", "", [], .Quiet, p, p.base, .ConnectDemo)
+    }
+    if !busy {
+        v.row("watching", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { top: 20.0 } }) { mut v =>
+            v.canvas("pulse", ui.Size { w: 8.0, h: 8.0 }) { mut c, _ =>
+                let mid = ui.canvas.Pt.new(4.0, 4.0)
+                c.line(mid, ui.canvas.Pt.new(4.1, 4.0), ui.canvas.StrokeStyle { width: 6.0, ink: p.accent_text, caps: ui.CAP_ROUND, drift: .Breathe { period_ns: 2200000000u64, low: 0.25 } })
+            }
+            v.decorative()
+            let note = ink(mut v, 12.0, ui.FACE_REGULAR, p.text3)
+            v.text("text", "Watching USB. This continues on its own.", note)
+        }
+    }
+}

@@ -1,0 +1,479 @@
+/// USB MTP device enumeration, interface & endpoint discovery, and Android diagnostic detection.
+namespace usb
+
+/// USB link speed classification.
+@derive(Copy, Eq, Show)
+pub enum UsbSpeed {
+    Unknown
+    Low
+    Full
+    High
+    Super
+    SuperPlus
+}
+
+pub fn UsbSpeed.from_libusb(raw: i32) -> UsbSpeed {
+    match raw {
+        1i32 => .Low
+        2i32 => .Full
+        3i32 => .High
+        4i32 => .Super
+        5i32 | 6i32 => .SuperPlus
+        _ => .Unknown
+    }
+}
+
+pub fn UsbSpeed.label(s: UsbSpeed) -> str {
+    match s {
+        .Unknown => "USB"
+        .Low => "USB 1.0 · 1.5 Mbps"
+        .Full => "USB 1.1 · 12 Mbps"
+        .High => "USB 2.0 · 480 Mbps"
+        .Super => "USB 3.2 · 5 Gbps"
+        .SuperPlus => "USB 3.2 · 10 Gbps"
+    }
+}
+
+/// Discovered USB device state for actionable user diagnostics.
+@derive(Copy, Eq, Show)
+pub enum DeviceStatus {
+    /// Device exposes an MTP interface with valid Bulk IN and Bulk OUT endpoints.
+    MtpReady
+    /// Recognizable Android vendor plugged in over USB without an active MTP interface
+    /// (typically Charging-only mode or screen locked).
+    ChargingOnly
+    /// Device has an MTP interface, but macOS refused access or another process holds it.
+    InterfaceBusy
+}
+
+/// Candidate Android USB device found during enumeration.
+@derive(Eq, Show)
+pub struct DiscoveredDevice {
+    pub vid: u16 = 0u16
+    pub pid: u16 = 0u16
+    pub bus: u8 = 0u8
+    pub address: u8 = 0u8
+    pub speed: UsbSpeed = .Unknown
+    pub manufacturer: str = ""
+    pub product: str = ""
+    pub serial: str = ""
+    pub iface_num: i32 = -1i32
+    pub alt_setting: i32 = 0i32
+    pub ep_in: u8 = 0u8
+    pub ep_out: u8 = 0u8
+    pub ep_int: u8 = 0u8
+    pub max_packet_in: u32 = 512u32
+    pub max_packet_out: u32 = 512u32
+    pub status: DeviceStatus = .MtpReady
+}
+
+pub fn DiscoveredDevice.display_name(d: DiscoveredDevice) -> str {
+    if !d.product.is_empty() { return d.product.clone() }
+    if !d.manufacturer.is_empty() { return "${d.manufacturer} Android" }
+    if known_android_vendor(d.vid) is .Some(v) { return "${v} Android" }
+    "Android Device (${d.vid}:${d.pid})"
+}
+
+/// Returns a vendor name for well-known Android OEM USB Vendor IDs so Blood Drain can diagnose
+/// Charging-only / locked phones plugged into a Mac.
+pub fn known_android_vendor(vid: u16) -> Option<str> {
+    match vid {
+        0x18D1u16 => .Some("Google")
+        0x04E8u16 => .Some("Samsung")
+        0x2A70u16 => .Some("OnePlus")
+        0x2717u16 => .Some("Xiaomi")
+        0x22B8u16 => .Some("Motorola")
+        0x0FCEu16 => .Some("Sony")
+        0x2970u16 => .Some("Nothing")
+        0x2AE5u16 => .Some("Fairphone")
+        0x22D9u16 => .Some("OPPO")
+        0x2D95u16 => .Some("vivo")
+        0x12D1u16 => .Some("Huawei")
+        0x0B05u16 => .Some("ASUS")
+        0x17EFu16 => .Some("Lenovo")
+        0x0BB4u16 => .Some("HTC")
+        0x1004u16 => .Some("LG")
+        0x0421u16 => .Some("Nokia")
+        0x0E8Du16 => .Some("MediaTek")
+        0x05C6u16 => .Some("Qualcomm")
+        _ => .None
+    }
+}
+
+priv fn read_usb_ascii_string(handle: u64, idx: u8) -> str needs { LibUsb } {
+    if idx == 0u8 || handle == 0u64 { return "" }
+    let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let n = LibUsb.get_string_descriptor_ascii(handle, idx, mut buf.slice_mut(0u64, 256u64), 255i32)
+    if n <= 0i32 { return "" }
+    let len = n.to_u64()
+    let slice = buf.view_of()[0u64..len]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => ""
+    }
+}
+
+/// Probes the Microsoft OS String Descriptor (string index 0xEE) for `"MSFT100"` followed by the
+/// Extended Compat ID descriptor (`wIndex = 0x0004`) containing `"MTP"`.
+priv fn probe_ms_os_mtp(handle: u64) -> bool needs { LibUsb } {
+    if handle == 0u64 { return false }
+    let buf: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    // Standard GET_DESCRIPTOR (0x06), STRING (0x03), index 0xEE -> wValue = 0x03EE
+    let n = LibUsb.control_transfer(
+        handle,
+        0x80u8, // Device-to-host, Standard, Device
+        0x06u8, // GET_DESCRIPTOR
+        0x03EEu16,
+        0x0000u16,
+        mut buf.slice_mut(0u64, 64u64),
+        64u16,
+        150u32,
+    )
+    if n < 18i32 { return false }
+    // Check UTF-16LE "MSFT100" at bytes 2..16
+    if buf[2] != 'M' || buf[4] != 'S' || buf[6] != 'F' || buf[8] != 'T'
+        || buf[10] != '1' || buf[12] != '0' || buf[14] != '0'
+    {
+        return false
+    }
+    let vendor_code = buf[16]
+    let compat: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let cn = LibUsb.control_transfer(
+        handle,
+        0xC0u8, // Device-to-host, Vendor, Device
+        vendor_code,
+        0x0000u16,
+        0x0004u16, // Extended Compat ID Feature Descriptor
+        mut compat.slice_mut(0u64, 64u64),
+        64u16,
+        150u32,
+    )
+    if cn < 24i32 { return false }
+    // CompatibleID starts at offset 16 + 2 = 18 ("MTP")
+    compat[18] == 'M' && compat[19] == 'T' && compat[20] == 'P'
+}
+
+@derive(Copy)
+struct FoundEndpoints {
+    pub found: bool = false
+    pub iface_num: i32 = -1i32
+    pub alt_setting: i32 = 0i32
+    pub ep_in: u8 = 0u8
+    pub ep_out: u8 = 0u8
+    pub ep_int: u8 = 0u8
+    pub max_packet_in: u32 = 512u32
+    pub max_packet_out: u32 = 512u32
+}
+
+priv fn inspect_config_for_mtp(cfg_ptr: u64, handle: u64, has_ms_mtp: bool) -> FoundEndpoints needs { LibUsb, std.Unsafe } {
+    if cfg_ptr == 0u64 { return FoundEndpoints {} }
+    let cfg = std.ffi.Ptr.from_raw<ConfigDescriptor>(cfg_ptr).read()
+    if cfg.interface_ptr == 0u64 || cfg.bNumInterfaces == 0u8 {
+        return FoundEndpoints {}
+    }
+
+    let ifaces = std.ffi.Ptr.from_raw<Interface>(cfg.interface_ptr)
+    for i in 0..cfg.bNumInterfaces.to_u64() {
+        let iface = ifaces.add(i).read()
+        if iface.altsetting == 0u64 || iface.num_altsetting <= 0i32 { continue }
+        let alts = std.ffi.Ptr.from_raw<InterfaceDescriptor>(iface.altsetting)
+        for a in 0..iface.num_altsetting.to_u64() {
+            let desc = alts.add(a).read()
+            if desc.endpoint == 0u64 || desc.bNumEndpoints < 2u8 { continue }
+
+            let is_still_image = desc.bInterfaceClass == CLASS_IMAGE
+                && desc.bInterfaceSubClass == SUBCLASS_STILL_IMAGE
+                && desc.bInterfaceProtocol == PROTO_PTP_MTP
+
+            let iface_str = if desc.iInterface > 0u8 && handle != 0u64 {
+                read_usb_ascii_string(handle, desc.iInterface)
+            } else {
+                ""
+            }
+            let lower_iface = std.text.ascii_lower_str(iface_str)
+            let is_named_mtp = lower_iface.contains("mtp")
+
+            let ep_in: u8 = 0u8
+            let ep_out: u8 = 0u8
+            let ep_int: u8 = 0u8
+            let mps_in: u32 = 512u32
+            let mps_out: u32 = 512u32
+
+            let eps = std.ffi.Ptr.from_raw<EndpointDescriptor>(desc.endpoint)
+            for e in 0..desc.bNumEndpoints.to_u64() {
+                let ep = eps.add(e).read()
+                let xfer = ep.bmAttributes & EP_TRANSFER_TYPE_MASK
+                let dir = ep.bEndpointAddress & EP_DIR_MASK
+                let mps = (ep.wMaxPacketSize & 0x07FFu16).to_u32()
+                if xfer == EP_TYPE_BULK {
+                    if dir == EP_DIR_IN && ep_in == 0u8 {
+                        ep_in = ep.bEndpointAddress
+                        if mps > 0u32 { mps_in = mps }
+                    } else if dir == EP_DIR_OUT && ep_out == 0u8 {
+                        ep_out = ep.bEndpointAddress
+                        if mps > 0u32 { mps_out = mps }
+                    }
+                } else if xfer == EP_TYPE_INTERRUPT && dir == EP_DIR_IN && ep_int == 0u8 {
+                    ep_int = ep.bEndpointAddress
+                }
+            }
+
+            let is_vendor_mtp = desc.bInterfaceClass == CLASS_VENDOR_SPEC
+                && desc.bInterfaceSubClass == 0xFFu8
+                && ep_in != 0u8 && ep_out != 0u8 && ep_int != 0u8
+                && (has_ms_mtp || is_named_mtp)
+
+            if ep_in != 0u8 && ep_out != 0u8 && (is_still_image || is_named_mtp || is_vendor_mtp) {
+                return FoundEndpoints {
+                    found: true
+                    iface_num: desc.bInterfaceNumber.to_i32()
+                    alt_setting: desc.bAlternateSetting.to_i32()
+                    ep_in
+                    ep_out
+                    ep_int
+                    max_packet_in: mps_in
+                    max_packet_out: mps_out
+                }
+            }
+        }
+    }
+    FoundEndpoints {}
+}
+
+/// Candidate USB device bundled with a retained `libusb_device *` reference (`dev_ptr`)
+/// so the background worker thread can call `open_device_ref` with ZERO `std.Unsafe` and ZERO
+/// main-thread blocking!
+@derive(Eq, Show)
+pub struct CandidateDevice {
+    pub info: DiscoveredDevice
+    pub dev_ptr: u64
+}
+
+/// Returns true if the active configuration exposes any non-phone peripheral class
+/// (Mass Storage 0x08, Audio 0x01, HID 0x03, Video 0x0E) so Samsung SSDs / webcams / mice
+/// are never misdiagnosed as Charging-only Android phones.
+priv fn is_non_phone_peripheral(cfg_ptr: u64) -> bool needs { std.Unsafe } {
+    if cfg_ptr == 0u64 { return false }
+    let cfg = std.ffi.Ptr.from_raw<ConfigDescriptor>(cfg_ptr).read()
+    if cfg.interface_ptr == 0u64 || cfg.bNumInterfaces == 0u8 { return false }
+    let ifaces = std.ffi.Ptr.from_raw<Interface>(cfg.interface_ptr)
+    for i in 0..cfg.bNumInterfaces.to_u64() {
+        let iface = ifaces.add(i).read()
+        if iface.altsetting == 0u64 || iface.num_altsetting <= 0i32 { continue }
+        let alts = std.ffi.Ptr.from_raw<InterfaceDescriptor>(iface.altsetting)
+        for a in 0..iface.num_altsetting.to_u64() {
+            let cls = alts.add(a).read().bInterfaceClass
+            if cls == 0x08u8 || cls == 0x01u8 || cls == 0x03u8 || cls == 0x0Eu8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Non-blocking (<1ms) descriptor-only USB bus scan suitable for the UI thread.
+/// Does NOT call `libusb_open`, `control_transfer`, or `claim_interface`; retains a
+/// `libusb_ref_device` pointer for each `MtpReady` candidate so the background worker thread
+/// can open and claim it off-thread without ever stalling the UI!
+pub fn scan_candidates_fast(ctx: u64) -> Vec<CandidateDevice> needs { LibUsb, std.Unsafe } {
+    let out: Vec<CandidateDevice> = []
+    if ctx == 0u64 { return out }
+
+    let list_ptr: u64 = 0u64
+    let count = LibUsb.get_device_list(ctx, mut list_ptr)
+    if count <= 0i64 || list_ptr == 0u64 {
+        return out
+    }
+    defer LibUsb.free_device_list(list_ptr, 1i32)
+
+    let devs = std.ffi.Ptr.from_raw<u64>(list_ptr)
+    for i in 0..count.to_u64() {
+        let dev = devs.add(i).read()
+        if dev == 0u64 { continue }
+
+        let desc = DeviceDescriptor {}
+        if LibUsb.get_device_descriptor(dev, mut desc) != LIBUSB_SUCCESS { continue }
+        if desc.bDeviceClass == 0x09u8 { continue } // USB Hub
+
+        let vendor_hint = known_android_vendor(desc.idVendor)
+        let cfg_ptr: u64 = 0u64
+        let cfg_rc = LibUsb.get_active_config_descriptor(dev, mut cfg_ptr)
+        if cfg_rc != LIBUSB_SUCCESS || cfg_ptr == 0u64 {
+            let _ = LibUsb.get_config_descriptor(dev, 0u8, mut cfg_ptr)
+        }
+
+        let found = inspect_config_for_mtp(cfg_ptr, 0u64, false)
+        let non_phone = is_non_phone_peripheral(cfg_ptr)
+        if cfg_ptr != 0u64 { LibUsb.free_config_descriptor(cfg_ptr) }
+
+        if !found.found && (vendor_hint is .None || non_phone) {
+            continue
+        }
+
+        let bus = LibUsb.get_bus_number(dev)
+        let address = LibUsb.get_device_address(dev)
+        let speed = UsbSpeed.from_libusb(LibUsb.get_device_speed(dev))
+        let mfg = match vendor_hint {
+            .Some(v) => v.clone()
+            .None => ""
+        }
+
+        if found.found {
+            let retained = LibUsb.ref_device(dev)
+            out.push(CandidateDevice {
+                info: DiscoveredDevice {
+                    vid: desc.idVendor
+                    pid: desc.idProduct
+                    bus
+                    address
+                    speed
+                    manufacturer: mfg
+                    iface_num: found.iface_num
+                    alt_setting: found.alt_setting
+                    ep_in: found.ep_in
+                    ep_out: found.ep_out
+                    ep_int: found.ep_int
+                    max_packet_in: found.max_packet_in
+                    max_packet_out: found.max_packet_out
+                    status: .MtpReady
+                }
+                dev_ptr: retained
+            })
+        } else {
+            out.push(CandidateDevice {
+                info: DiscoveredDevice {
+                    vid: desc.idVendor
+                    pid: desc.idProduct
+                    bus
+                    address
+                    speed
+                    manufacturer: mfg
+                    status: .ChargingOnly
+                }
+                dev_ptr: 0u64
+            })
+        }
+    }
+    out
+}
+
+/// Scans all USB buses for MTP-capable Android devices and Charging-only Android phones.
+pub fn scan_devices(ctx: u64) -> Vec<DiscoveredDevice> needs { LibUsb, std.Unsafe } {
+    let out: Vec<DiscoveredDevice> = []
+    if ctx == 0u64 { return out }
+
+    let list_ptr: u64 = 0u64
+    let count = LibUsb.get_device_list(ctx, mut list_ptr)
+    if count <= 0i64 || list_ptr == 0u64 {
+        return out
+    }
+    defer LibUsb.free_device_list(list_ptr, 1i32)
+
+    let devs = std.ffi.Ptr.from_raw<u64>(list_ptr)
+    for i in 0..count.to_u64() {
+        let dev = devs.add(i).read()
+        if dev == 0u64 { continue }
+
+        let desc = DeviceDescriptor {}
+        if LibUsb.get_device_descriptor(dev, mut desc) != LIBUSB_SUCCESS { continue }
+
+        // Skip USB hubs (class 0x09)
+        if desc.bDeviceClass == 0x09u8 { continue }
+
+        let vendor_hint = known_android_vendor(desc.idVendor)
+        let cfg_ptr: u64 = 0u64
+        let cfg_rc = LibUsb.get_active_config_descriptor(dev, mut cfg_ptr)
+        if cfg_rc != LIBUSB_SUCCESS || cfg_ptr == 0u64 {
+            let _ = LibUsb.get_config_descriptor(dev, 0u8, mut cfg_ptr)
+        }
+
+        // Fast pass without opening handle first to avoid touching unrelated Apple/HID/Mass-Storage devices.
+        let quick = inspect_config_for_mtp(cfg_ptr, 0u64, false)
+        let non_phone = is_non_phone_peripheral(cfg_ptr)
+        if !quick.found && (vendor_hint is .None || non_phone) {
+            if cfg_ptr != 0u64 { LibUsb.free_config_descriptor(cfg_ptr) }
+            continue
+        }
+
+        let handle: u64 = 0u64
+        let open_rc = LibUsb.open(dev, mut handle)
+        let manufacturer = if open_rc == LIBUSB_SUCCESS {
+            read_usb_ascii_string(handle, desc.iManufacturer)
+        } else {
+            match vendor_hint {
+                .Some(v) => v.clone()
+                .None => ""
+            }
+        }
+        let product = if open_rc == LIBUSB_SUCCESS {
+            read_usb_ascii_string(handle, desc.iProduct)
+        } else {
+            ""
+        }
+        let serial = if open_rc == LIBUSB_SUCCESS {
+            read_usb_ascii_string(handle, desc.iSerialNumber)
+        } else {
+            ""
+        }
+
+        let found = if quick.found {
+            quick
+        } else if open_rc == LIBUSB_SUCCESS {
+            let ms_mtp = probe_ms_os_mtp(handle)
+            inspect_config_for_mtp(cfg_ptr, handle, ms_mtp)
+        } else {
+            FoundEndpoints {}
+        }
+
+        let bus = LibUsb.get_bus_number(dev)
+        let address = LibUsb.get_device_address(dev)
+        let speed = UsbSpeed.from_libusb(LibUsb.get_device_speed(dev))
+
+        if open_rc == LIBUSB_SUCCESS && handle != 0u64 {
+            LibUsb.close(handle)
+        }
+        if cfg_ptr != 0u64 {
+            LibUsb.free_config_descriptor(cfg_ptr)
+        }
+
+        if found.found {
+            let status = if open_rc == LIBUSB_ERROR_ACCESS || open_rc == LIBUSB_ERROR_BUSY {
+                DeviceStatus.InterfaceBusy
+            } else {
+                DeviceStatus.MtpReady
+            }
+            out.push(DiscoveredDevice {
+                vid: desc.idVendor
+                pid: desc.idProduct
+                bus
+                address
+                speed
+                manufacturer
+                product
+                serial
+                iface_num: found.iface_num
+                alt_setting: found.alt_setting
+                ep_in: found.ep_in
+                ep_out: found.ep_out
+                ep_int: found.ep_int
+                max_packet_in: found.max_packet_in
+                max_packet_out: found.max_packet_out
+                status
+            })
+        } else if vendor_hint is .Some(_) {
+            out.push(DiscoveredDevice {
+                vid: desc.idVendor
+                pid: desc.idProduct
+                bus
+                address
+                speed
+                manufacturer
+                product
+                serial
+                status: .ChargingOnly
+            })
+        }
+    }
+    out
+}

@@ -1,0 +1,283 @@
+/// The app driven through real key and pointer input, headless, against the demo phone.
+namespace blood_drain
+
+priv fn feed(mut scene: ui.Scene<Msg>, mut s: AppState, ev: ui.Input) {
+    scene.input_with(mut s, ev, draw_app) { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        move c
+    }
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+}
+
+/// Lets sheets finish fading in. They take the keyboard only once they are visible.
+priv fn settle(mut scene: ui.Scene<Msg>, mut s: AppState) {
+    for _ in 0..3u64 { feed(mut scene, mut s, .Tick { now_ns: scene.now_ns + 400000000u64 }) }
+}
+
+priv fn press(mut scene: ui.Scene<Msg>, mut s: AppState, key: ui.KeyIn, mods: ui.Mods) {
+    feed(mut scene, mut s, .Key { key, mods })
+    settle(mut scene, mut s)
+}
+
+priv fn tap(mut scene: ui.Scene<Msg>, mut s: AppState, x: f32, y: f32) {
+    feed(mut scene, mut s, .Down { x, y })
+    feed(mut scene, mut s, .Up { x, y })
+}
+
+priv fn tell(mut s: AppState, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update_state(mut s, move msg, mut cmds)
+}
+
+priv fn open_scene(s: AppState) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(2048u64, s.win_w, s.win_h)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    scene
+}
+
+/// Redraws after the state changed outside an input, as the runner does for worker events.
+priv fn redraw(mut scene: ui.Scene<Msg>, s: AppState) {
+    let sh = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+}
+
+priv fn demo_state() -> AppState {
+    let s = build_demo_snapshot("list")
+    s.view_mode = .Grid
+    s
+}
+
+test "Return walks a Drain from the bar to the receipt, and Escape backs out of it" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    assert s.modal == .DrainReview
+    press(mut scene, mut s, .Escape, ui.Mods {})
+    assert s.modal == .None && !s.progress.active
+
+    press(mut scene, mut s, .Char { ch: 'd' }, ui.Mods { cmd: true })
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    assert s.progress.active && s.progress.total_files == s.drain_plan.total_new()
+    // The same sheet carries on as the progress view.
+    assert s.modal == .DrainReview
+
+    s.session_gen = 1u64
+    apply_worker_event(mut s, .TransferFinished { receipt: transfer.TransferReceipt { session_gen: 1u64, copied_count: 14u64, dest_dir: "/tmp/out" } })
+    assert !s.progress.active && s.receipt.is_some() && s.modal == .DrainReview
+    redraw(mut scene, s)
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    assert s.modal == .None && s.receipt.is_none()
+}
+
+test "Return never confirms a delete" {
+    let s = demo_state()
+    tell(mut s, .ClickItem { handle: s.items[0].info.handle, pick: .Only })
+    let scene = open_scene(s)
+    press(mut scene, mut s, .Backspace, ui.Mods { cmd: true })
+    assert s.modal is .DeleteConfirm { .. }
+    s.pending_actions.clear()
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    press(mut scene, mut s, .Space, ui.Mods {})
+    assert s.modal is .DeleteConfirm { .. }
+    assert s.pending_actions.is_empty()
+}
+
+test "clicks select like Finder: replace, toggle, and extend from the anchor in either direction" {
+    let s = demo_state()
+    let h = [s.items[i].info.handle for i in 0..6u64]
+    tell(mut s, .ClickItem { handle: h[4], pick: .Only })
+    tell(mut s, .ClickItem { handle: h[2], pick: .Range })
+    assert s.selected == [h[2], h[3], h[4]]
+    // A second extension pivots on the same anchor instead of growing the first.
+    tell(mut s, .ClickItem { handle: h[5], pick: .Range })
+    assert s.selected == [h[4], h[5]]
+    tell(mut s, .ClickItem { handle: h[0], pick: .Toggle })
+    tell(mut s, .ClickItem { handle: h[4], pick: .Toggle })
+    assert s.selected == [h[5], h[0]]
+    tell(mut s, .ClickItem { handle: h[1], pick: .Only })
+    assert s.selected == [h[1]]
+}
+
+test "pressing a photo selects it, and pressing empty space clears it" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    let row = PANEL_INSET + HEADER_H + HEADING_H + 40.0
+    tap(mut scene, mut s, SIDEBAR_W + GRID_PAD + 30.0, row)
+    assert s.selected == [s.items[0].info.handle]
+    // Beside the month heading.
+    tap(mut scene, mut s, SIDEBAR_W + 420.0, PANEL_INSET + HEADER_H + 24.0)
+    assert s.selected.is_empty()
+}
+
+test "arrow keys cross rows to the closest photo and scroll it into view" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    press(mut scene, mut s, .Right, ui.Mods {})
+    assert s.cursor == .Some(s.items[0].info.handle)
+    press(mut scene, mut s, .Right, ui.Mods {})
+    press(mut scene, mut s, .Right, ui.Mods {})
+    let flow = current_flow(s)
+    let from = s.index_of(s.cursor) ?? 99u64
+    press(mut scene, mut s, .Down, ui.Mods {})
+    let to = s.index_of(s.cursor) ?? 99u64
+    let mid = flow.x[from] + flow.w[from] * 0.5
+    assert flow.row_span(to) != flow.row_span(from)
+    assert flow.x[to] - GRID_GAP <= mid && mid <= flow.x[to] + flow.w[to] + GRID_GAP
+
+    for _ in 0..12u64 { press(mut scene, mut s, .Down, ui.Mods {}) }
+    let last = s.index_of(s.cursor) ?? 99u64
+    let (top, h) = flow.row_span(last) ?? (0.0, 0.0)
+    assert last == s.items.len() - 1u64 || flow.step_row(last, true) == last
+    assert s.scroll_to.is_some()
+    assert top >= s.scroll_y && top + h <= s.scroll_y + content_height(s.win_h)
+}
+
+test "the photo grid fills its width and places every file once, at any window size" {
+    let s = demo_state()
+    for width in [260.0f32, 412.0, 668.0, 868.0, 1500.0, 2400.0] {
+        let flow = gallery_flow(s.items.view_of(), width, true)
+        let next = 0u64
+        let y = 0.0
+        for r in 0..flow.rows.len() {
+            let row = flow.rows[r]
+            assert row.y >= y - 0.01
+            y = row.y + row.h
+            if row.kind is .Tiles { from, to } {
+                assert from == next && to > from
+                next = to
+                let right = flow.x[to - 1u64] + flow.w[to - 1u64]
+                assert right <= width + 0.5
+                // Only the last row of a group may stop short of the edge.
+                let ends_group = r + 1u64 == flow.rows.len() || flow.rows[r + 1u64].kind is .Heading { .. }
+                assert ends_group || right >= width - 0.5
+            }
+        }
+        assert next == s.items.len()
+    }
+}
+
+test "a large roll only asks for thumbnails near the viewport and lets distant ones go" {
+    let s = demo_state()
+    let photo = s.items[0].clone()
+    s.catalog.clear()
+    for i in 0..3000u64 {
+        let it = photo.clone()
+        it.info.handle = (5000u64 + i).to_u32()
+        s.catalog.push(move it)
+    }
+    refresh_view(mut s)
+    s.pending_actions.clear()
+    let (_, end) = window_items(s)
+    assert end > 0u64 && end < 100u64
+
+    // Scroll the whole way down, answering every request as the phone would.
+    let far = current_flow(s).height - content_height(s.win_h)
+    let y = 0.0
+    while y < far {
+        s.scroll_y = y
+        queue_visible_thumbs(mut s)
+        for act in move std.mem.take(mut s.pending_actions) {
+            if act is .RequestThumb { handle } { keep_thumb(mut s, handle, ui.ImageId.external(ui.ExternalSlot { raw: handle })) }
+        }
+        y += 300.0
+    }
+    assert s.thumb_order.len() <= 360u64
+    assert !s.pending_release_images.is_empty()
+    let (first, last) = window_items(s)
+    for i in first..last { assert s.thumb_ids.lookup(s.items[i].info.handle).is_some() }
+    // The top was released, so coming back asks for it again.
+    s.scroll_y = 0.0
+    queue_visible_thumbs(mut s)
+    assert !s.pending_actions.is_empty()
+}
+
+test "the palette filters as you type and Return runs the highlighted command" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    press(mut scene, mut s, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert s.palette_open
+    feed(mut scene, mut s, .Commit { text: "screensh" })
+    assert s.palette_query == "screensh"
+    assert palette_rows(s)[0].title == "Screenshots"
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    assert !s.palette_open && s.nav == .Screenshots && s.items.len() == 2u64
+}
+
+test "Return in search moves to the first result instead of starting a Drain" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    press(mut scene, mut s, .Char { ch: 'f' }, ui.Mods { cmd: true })
+    feed(mut scene, mut s, .Commit { text: "japan" })
+    assert s.search == "japan" && s.items.len() == 2u64
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    assert s.modal == .None && s.selected == [s.items[0].info.handle]
+    // The arrow keys belong to the files again.
+    press(mut scene, mut s, .Right, ui.Mods {})
+    assert s.selected == [s.items[1].info.handle]
+}
+
+test "unplugging mid-Drain keeps what is left on screen until the phone is back" {
+    let s = demo_state()
+    let (conn, storages, catalog) = (s.conn.clone(), s.storages.clone(), s.catalog.clone())
+    let scene = open_scene(s)
+    tell(mut s, .OpenDrainModal)
+    tell(mut s, .StartDrain)
+    s.session_gen = 1u64
+    apply_worker_event(mut s, .TransferFinished { receipt: transfer.TransferReceipt { session_gen: 1u64, copied_count: 5u64, remaining_count: 9u64, disconnected: true } })
+    assert !s.progress.active && s.conn == .NoDevice
+    redraw(mut scene, s)
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    assert s.modal == .None && s.receipt is .Some(r) && r.remaining_count == 9u64
+    apply_worker_event(mut s, .DeviceLoaded { session_gen: 2u64, conn, storages, catalog, root_items: [], pref: .None })
+    assert s.receipt.is_none() && s.nav == .New
+}
+
+test "a phone opens on what is new, and on its photos once everything is copied" {
+    for copied in [false, true] {
+        let s = demo_state()
+        let catalog = s.catalog.clone()
+        for i in 0..catalog.len() { catalog[i].imported = copied }
+        s.nav = .Documents
+        // A real phone reports itself first and its files a moment later.
+        apply_worker_event(mut s, .DeviceLoaded { session_gen: 2u64, conn: s.conn.clone(), storages: s.storages.clone(), catalog: [], root_items: [], pref: .None })
+        assert s.loading && s.items.is_empty()
+        apply_worker_event(mut s, .CatalogUpdated { session_gen: 2u64, storages: s.storages.clone(), catalog: catalog.clone() })
+        assert s.nav == (if copied { NavSection.Photos } else { NavSection.New })
+        // Later refreshes leave the user where they are.
+        tell(mut s, .SelectNav { section: .Videos })
+        apply_worker_event(mut s, .CatalogUpdated { session_gen: 2u64, storages: s.storages.clone(), catalog })
+        assert s.nav == .Videos
+    }
+}
+
+/// Runs the toolkit's layout linter over each screen at the smallest, default and a large window.
+priv fn lint_screens(screens: [str]) {
+    let sizes: [(f32, f32); 3] = [(WIN_MIN_W, WIN_MIN_H), (WIN_W, WIN_H), (1720.0, 1080.0)]
+    let found: Vec<str> = []
+    for screen in screens {
+        let s = build_demo_snapshot(screen)
+        for size in sizes {
+            s.win_w = size.0
+            s.win_h = size.1
+            let scene = open_scene(s)
+            for f in ui.lint_layout(scene, ui.LayoutLintConfig {}) {
+                found.push("${screen} ${size.0}x${size.1}: ${f.rule.slug()} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}: ${f.detail} (${f.measured})")
+            }
+        }
+    }
+    for line in found { dbg(line.clone()) }
+    assert found.is_empty()
+}
+
+test "layout lint: welcome screens" { lint_screens(["home", "home-update", "charging", "busy", "unplugged"]) }
+
+test "layout lint: library" { lint_screens(["grid", "new", "list", "browse", "empty", "loading", "update"]) }
+
+test "layout lint: details and action bar" { lint_screens(["inspector", "multi", "transfer", "receipt"]) }
+
+test "layout lint: menus and palette" { lint_screens(["menu", "sort", "device", "palette", "find"]) }
+
+test "layout lint: sheets" { lint_screens(["drain", "draining", "drained", "backup", "delete", "rename", "faults"]) }

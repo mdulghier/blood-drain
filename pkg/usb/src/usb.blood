@@ -1,0 +1,4 @@
+namespace usb
+
+/// Pure-Blood libusb-1.0 USB MTP transport package (zero custom C).
+pub const USB_BACKEND: str = "libusb-1.0"

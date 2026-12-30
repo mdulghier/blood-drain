@@ -1,0 +1,175 @@
+/// Unit tests for PTP/MTP binary encoding, UTF-16LE codec, and container framing edge cases.
+namespace ptp
+
+test "UTF-16LE roundtrip ASCII, accented Latin, CJK, and emoji surrogates" {
+    let cases: [str; 5] = [
+        "",
+        "IMG_20261229_104200.jpg",
+        "café_straße_naïve.png",
+        "東京_渋谷_2026.mp4",
+        "vacation_🌅📸_final.jpg",
+    ]
+    for i in 0..cases.len() {
+        let original = cases[i]
+        let b = std.bytes.Bytes.new()
+        write_ptp_string(mut b, original)
+        let raw = std.bytes.Bytes.into_vec(move b)
+        let r = Reader.new(raw.view_of())
+        let decoded = read_ptp_string(raw.view_of(), mut r)?
+        assert decoded == original
+        assert r.remaining() == 0u64
+    }
+}
+
+test "container header encode/decode and command encoding" {
+    let cmd = encode_command(OP_OPEN_SESSION, 7u32, [1u32])
+    assert cmd.len() == 16u64
+    let hdr = decode_header(cmd.view_of())?
+    assert hdr.length == 16u32
+    assert hdr.kind == CONTAINER_CMD
+    assert hdr.code == OP_OPEN_SESSION
+    assert hdr.tx_id == 7u32
+    let r = Reader { pos: HEADER_SIZE, len: cmd.len() }
+    let sid = read_u32(cmd.view_of(), mut r)?
+    assert sid == 1u32
+}
+
+/// Minimal loopback scriptable BulkPipe for testing framing edge cases (split header, exact ZLP,
+/// 4 GiB+ sentinel stream, transaction ID mismatch, and stall recovery).
+struct ScriptedPipe {
+    mps: u32 = 512u32
+    out_packets: Vec<Vec<u8>> = []
+    in_packets: Vec<Vec<u8>> = []
+    in_cursor: u64 = 0u64
+    stall_next_read: bool = false
+    halt_clears: u64 = 0u64
+}
+
+layer ScriptedBulk(move pipe: std.sync.Shared<std.sync.Mutex<ScriptedPipe>>): BulkPipe {
+    fn max_packet_out() -> u32 {
+        pipe.with_mutex { s => s.mps }
+    }
+    fn max_packet_in() -> u32 {
+        pipe.with_mutex { s => s.mps }
+    }
+    fn write_bulk(data: [u8], _timeout_ms: u32) -> u64 fails { PtpError } {
+        pipe.with_mutex { mut s =>
+            s.out_packets.push(data.to_vec())
+            data.len()
+        }
+    }
+    fn read_bulk(mut dst: [u8], _timeout_ms: u32) -> u64 fails { PtpError } {
+        let pkt_res: Result<Vec<u8>, PtpError> = pipe.with_mutex { mut s =>
+            if s.stall_next_read {
+                s.stall_next_read = false
+                .Err(PtpError.Stall)
+            } else if s.in_cursor >= s.in_packets.len() {
+                .Err(PtpError.Truncated)
+            } else {
+                let p = s.in_packets[s.in_cursor].clone()
+                s.in_cursor += 1u64
+                .Ok(move p)
+            }
+        }
+        let pkt = match move pkt_res {
+            .Ok(p) => move p
+            .Err(e) => fail e
+        }
+        let n = if pkt.len() < dst.len() { pkt.len() } else { dst.len() }
+        for i in 0..n {
+            dst[i] = pkt[i]
+        }
+        n
+    }
+    fn clear_halt_in() fails { PtpError } {
+        pipe.with_mutex { mut s => s.halt_clears += 1u64 }
+    }
+    fn clear_halt_out() fails { PtpError } {
+        pipe.with_mutex { mut s => s.halt_clears += 1u64 }
+    }
+}
+
+test "split 12-byte header, exact packet boundary trailing ZLP, and stall recovery" {
+    // Payload of 500 bytes + 12 byte header = 512 bytes (exact USB 2.0 HS packet boundary!).
+    let body: Vec<u8> = Vec.filled<u8>(500u64, 0xABu8)
+    let hdr_b = std.bytes.Bytes.new()
+    ContainerHeader.encode(ContainerHeader {
+        length: 512u32
+        kind: CONTAINER_DATA
+        code: OP_GET_OBJECT
+        tx_id: 42u32
+    }, mut hdr_b)
+    let hdr_pkt = std.bytes.Bytes.into_vec(move hdr_b)
+    let resp_pkt = encode_response(RESP_OK, 42u32, [])
+    let empty_zlp: Vec<u8> = []
+
+    let state = std.sync.Shared.new(std.sync.Mutex.new(ScriptedPipe {
+        mps: 512u32
+        in_packets: [hdr_pkt, body.clone(), empty_zlp, resp_pkt]
+        stall_next_read: true
+    }))
+    defer std.sync.Shared.release_mutex(move state)
+    let got_data: Vec<u8> = []
+    provide { ScriptedBulk(state.share()) } {
+        let (data, resp) = trans_recv_data(OP_GET_OBJECT, 42u32, [1u32], 1024u64)?
+        assert resp.code == RESP_OK
+        got_data = move data
+    }
+    assert got_data.len() == 500u64
+    assert got_data[0] == 0xABu8
+    assert got_data[499] == 0xABu8
+    let clears = state.with_mutex { s => s.halt_clears }
+    assert clears == 1u64
+}
+
+test "outbound send_stream emits explicit ZLP on exact 512-byte boundary" {
+    let payload: Vec<u8> = Vec.filled<u8>(500u64, 0x55u8)
+    let resp_pkt = encode_response(RESP_OK, 9u32, [])
+    let state = std.sync.Shared.new(std.sync.Mutex.new(ScriptedPipe {
+        mps: 512u32
+        in_packets: [resp_pkt]
+    }))
+    defer std.sync.Shared.release_mutex(move state)
+    let sent_off: u64 = 0u64
+    provide { ScriptedBulk(state.share()) } {
+        let resp = trans_send_stream(OP_SEND_OBJECT, 9u32, [], 500u64) { mut dst =>
+            let rem = payload.len() - sent_off
+            let take = if rem < dst.len() { rem } else { dst.len() }
+            for i in 0..take { dst[i] = payload[sent_off + i] }
+            sent_off += take
+            take
+        }?
+        assert resp.code == RESP_OK
+    }
+    let pkts = state.with_mutex { s => s.out_packets.len() }
+    // Expect: [0] command (12B), [1] data container (512B), [2] explicit ZLP (0B)
+    assert pkts == 3u64
+    let last_len = state.with_mutex { s => s.out_packets[2].len() }
+    assert last_len == 0u64
+}
+
+test "sentinel 0xFFFFFFFF streaming finishes cleanly on short packet" {
+    let p1 = std.bytes.Bytes.new()
+    ContainerHeader.encode(ContainerHeader {
+        length: SIZE_SENTINEL_32
+        kind: CONTAINER_DATA
+        code: OP_GET_OBJECT
+        tx_id: 3u32
+    }, mut p1)
+    for _ in 0..500u64 { p1.push_byte(1u8) }
+    let p2: Vec<u8> = Vec.filled<u8>(100u64, 2u8)
+    let resp_pkt = encode_response(RESP_OK, 3u32, [])
+    let state = std.sync.Shared.new(std.sync.Mutex.new(ScriptedPipe {
+        mps: 512u32
+        in_packets: [std.bytes.Bytes.into_vec(move p1), p2, resp_pkt]
+    }))
+    defer std.sync.Shared.release_mutex(move state)
+    let total: u64 = 0u64
+    provide { ScriptedBulk(state.share()) } {
+        let resp = trans_recv_stream(OP_GET_OBJECT, 3u32, [7u32], .Some(600u64)) { chunk =>
+            total += chunk.len()
+        }?
+        assert resp.code == RESP_OK
+    }
+    assert total == 600u64
+}

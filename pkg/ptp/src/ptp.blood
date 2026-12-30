@@ -1,0 +1,4 @@
+namespace ptp
+
+/// Pure-Blood PTP/MTP 1.1 wire protocol package.
+pub const PTP_SPEC_VERSION: u32 = 100u32

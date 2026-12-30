@@ -1,0 +1,385 @@
+/// Transport seam below PTP/MTP framing and complete USB Bulk-Only container engine.
+///
+/// Both the real macOS libusb USB backend and the virtual Demo Phone responder implement
+/// `BulkPipe`, so every command, split-header packet, exact packet-boundary ZLP, 4 GiB+
+/// sentinel stream, and stall recovery path runs through the exact same production code.
+namespace ptp
+
+/// Default bulk transfer timeout for control/metadata commands (ms).
+pub const CMD_TIMEOUT_MS: u32 = 5000u32
+/// Default bulk transfer timeout for streaming data chunks (ms).
+pub const DATA_TIMEOUT_MS: u32 = 30000u32
+/// Streaming read/write chunk size (256 KiB; exact multiple of 512 and 1024).
+pub const STREAM_CHUNK_BYTES: u64 = 262144u64
+
+/// USB Bulk-Only pipe service implemented by `usb.UsbPipe` and `demo.DemoPipe`.
+pub service BulkPipe {
+    /// Bulk OUT endpoint `wMaxPacketSize` (typically 512 for USB 2.0 HS or 1024 for USB 3.x SS).
+    fn max_packet_out() -> u32
+    /// Bulk IN endpoint `wMaxPacketSize`.
+    fn max_packet_in() -> u32
+    /// Writes bytes to the Bulk OUT endpoint. Empty slice sends a Zero-Length Packet (ZLP).
+    fn write_bulk(data: [u8], timeout_ms: u32) -> u64 fails { PtpError }
+    /// Reads up to `dst.len()` bytes from the Bulk IN endpoint. Returns 0 on a received ZLP.
+    fn read_bulk(mut dst: [u8], timeout_ms: u32) -> u64 fails { PtpError }
+    /// Clears a HALT/STALL condition on the Bulk IN endpoint.
+    fn clear_halt_in() fails { PtpError }
+    /// Clears a HALT/STALL condition on the Bulk OUT endpoint.
+    fn clear_halt_out() fails { PtpError }
+}
+
+/// Decoded PTP/MTP Response container.
+@derive(Eq, Show)
+pub struct Response {
+    pub code: u16
+    pub tx_id: u32
+    pub params: Vec<u32>
+}
+
+/// Writes `data` completely to Bulk OUT, handling partial writes and an explicit trailing ZLP
+/// when `send_zlp_if_exact` is true and `total_sent` is a positive exact multiple of `wMaxPacketSize`.
+///
+/// Required on macOS because libusb's `LIBUSB_TRANSFER_ADD_ZERO_PACKET` is Linux-only.
+pub fn write_all_bulk(data: [u8], timeout_ms: u32, send_zlp_if_exact: bool) needs { BulkPipe } fails { PtpError } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let wrote = BulkPipe.write_bulk(data[off..data.len()], timeout_ms)?
+        if wrote == 0u64 {
+            fail .Protocol { message: "bulk OUT returned 0 bytes before completion" }
+        }
+        off += wrote
+    }
+    if send_zlp_if_exact {
+        let mps = BulkPipe.max_packet_out().to_u64()
+        if mps > 0u64 && data.len() > 0u64 && (data.len() % mps) == 0u64 {
+            let empty: [u8] = []
+            let _ = BulkPipe.write_bulk(empty, timeout_ms)?
+        }
+    }
+}
+
+/// Issues a PTP/MTP command container on Bulk OUT.
+pub fn send_command(code: u16, tx_id: u32, params: [u32]) needs { BulkPipe } fails { PtpError } {
+    let packet = encode_command(code, tx_id, params)
+    write_all_bulk(packet.view_of(), CMD_TIMEOUT_MS, true)?
+}
+
+/// Parses a PTP Response container from a received packet buffer.
+priv fn parse_response_packet(buf: [u8], expected_tx: u32) -> Response fails { PtpError } {
+    let hdr = decode_header(buf)?
+    if hdr.kind != CONTAINER_RESP {
+        fail .Protocol { message: "expected Response container (3), got ${hdr.kind}" }
+    }
+    if hdr.tx_id != expected_tx {
+        fail .TransactionMismatch { expected: expected_tx, got: hdr.tx_id }
+    }
+    let declared = hdr.length.to_u64()
+    if declared < HEADER_SIZE || declared > buf.len() {
+        fail .Protocol { message: "malformed Response length ${declared} (packet ${buf.len()})" }
+    }
+    let body_len = declared - HEADER_SIZE
+    if (body_len % 4u64) != 0u64 {
+        fail .Protocol { message: "unaligned Response parameter length ${body_len}" }
+    }
+    let param_count = body_len / 4u64
+    let params: Vec<u32> = Vec.with_capacity<u32>(param_count)
+    let r = Reader { pos: HEADER_SIZE, len: declared }
+    for _ in 0..param_count {
+        params.push(read_u32(buf, mut r)?)
+    }
+    Response { code: hdr.code, tx_id: hdr.tx_id, params }
+}
+
+/// Reads a standalone Response container from Bulk IN (with one stall-clear retry).
+pub fn read_response(expected_tx: u32) -> Response needs { BulkPipe } fails { PtpError } {
+    let scratch: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let n = try {
+        BulkPipe.read_bulk(mut scratch.slice_mut(0u64, 512u64), CMD_TIMEOUT_MS)?
+    } catch {
+        PtpError.Stall => {
+            BulkPipe.clear_halt_in()?
+            BulkPipe.read_bulk(mut scratch.slice_mut(0u64, 512u64), CMD_TIMEOUT_MS)?
+        }
+        _ => ?
+    }
+    // Skip a stray trailing ZLP left over from an exact-boundary Data phase.
+    if n == 0u64 {
+        n = BulkPipe.read_bulk(mut scratch.slice_mut(0u64, 512u64), CMD_TIMEOUT_MS)?
+    }
+    if n < HEADER_SIZE { fail .Truncated }
+    parse_response_packet(scratch.view_of()[0u64..n], expected_tx)?
+}
+
+/// Checks a Response code, translating BUSY and non-OK responses into `PtpError`.
+pub fn check_response(move resp: Response) -> Response fails { PtpError } {
+    if resp.code == RESP_OK { return resp }
+    if resp.code == RESP_DEVICE_BUSY { fail .DeviceBusy }
+    fail .Response { code: resp.code, message: response_name(resp.code) }
+}
+
+/// Executes a command with NO data phase (Command -> Response).
+pub fn trans_no_data(code: u16, tx_id: u32, params: [u32]) -> Response needs { BulkPipe } fails { PtpError } {
+    send_command(code, tx_id, params)?
+    let resp = read_response(tx_id)?
+    check_response(move resp)?
+}
+
+/// Executes a command with an IN data phase buffered into memory (for metadata, thumbnails, lists).
+/// Handles both combined header+payload packets and split 12-byte header packets, exact packet-
+/// boundary trailing ZLPs, and immediate Response containers (when a device rejects before Data).
+pub fn trans_recv_data(code: u16, tx_id: u32, params: [u32], max_bytes: u64) -> (Vec<u8>, Response) needs { BulkPipe } fails { PtpError } {
+    let payload: Vec<u8> = []
+    let resp = trans_recv_stream(code, tx_id, params, .None) { chunk =>
+        if payload.len() + chunk.len() > max_bytes {
+            fail .Protocol { message: "MTP metadata response exceeded safety cap" }
+        }
+        payload.push_bytes(chunk)
+    }?
+    (payload, resp)
+}
+
+/// Executes a command with a streaming IN data phase.
+///
+/// Supports:
+/// - Combined header+payload first packet AND separate 12-byte header packet
+/// - 32-bit exact length AND 0xFFFFFFFF 4 GiB+ sentinel (using `known_size` or short-packet/ZLP end)
+/// - Reusable fixed chunk buffer (zero full-file RAM buffering!)
+/// - Direct error/cancellation propagation from `on_chunk`
+pub fn trans_recv_stream(
+    code: u16,
+    tx_id: u32,
+    params: [u32],
+    known_size: Option<u64>,
+    on_chunk: ([u8]) -> () fails E,
+) -> Response needs { BulkPipe } fails { PtpError, E } {
+    send_command(code, tx_id, params)?
+
+    let mps = BulkPipe.max_packet_in().to_u64()
+    let read_size = if mps > 0u64 {
+        let mult = STREAM_CHUNK_BYTES / mps
+        if mult > 0u64 { mult * mps } else { mps }
+    } else {
+        STREAM_CHUNK_BYTES
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(read_size, 0u8)
+
+    // First bulk IN read: may be Data container OR immediate Response (error).
+    let first_n = try {
+        BulkPipe.read_bulk(mut buf.slice_mut(0u64, read_size), DATA_TIMEOUT_MS)?
+    } catch {
+        PtpError.Stall => {
+            BulkPipe.clear_halt_in()?
+            BulkPipe.read_bulk(mut buf.slice_mut(0u64, read_size), DATA_TIMEOUT_MS)?
+        }
+        _ => ?
+    }
+    if first_n < HEADER_SIZE { fail .Truncated }
+
+    let hdr = decode_header(buf.view_of()[0u64..first_n])?
+    if hdr.tx_id != tx_id {
+        fail .TransactionMismatch { expected: tx_id, got: hdr.tx_id }
+    }
+    if hdr.kind == CONTAINER_RESP {
+        let resp = parse_response_packet(buf.view_of()[0u64..first_n], tx_id)?
+        return check_response(move resp)?
+    }
+    if hdr.kind != CONTAINER_DATA {
+        fail .Protocol { message: "expected Data (2) or Response (3) container, got ${hdr.kind}" }
+    }
+    if hdr.code != code {
+        fail .Protocol { message: "Data container opcode mismatch: expected 0x${code}, got 0x${hdr.code}" }
+    }
+
+    let is_sentinel = hdr.length == SIZE_SENTINEL_32
+    let expected_payload: Option<u64> = if !is_sentinel {
+        if hdr.length.to_u64() < HEADER_SIZE {
+            fail .Protocol { message: "Data container length < 12" }
+        }
+        .Some(hdr.length.to_u64() - HEADER_SIZE)
+    } else {
+        known_size
+    }
+
+    let received: u64 = 0u64
+    let first_payload = first_n - HEADER_SIZE
+    if first_payload > 0u64 {
+        if expected_payload is .Some(exp) && first_payload > exp {
+            fail .Protocol { message: "Data container exceeded declared length (${first_payload} > ${exp})" }
+        }
+        on_chunk(buf.view_of()[HEADER_SIZE .. HEADER_SIZE + first_payload])?
+        received += first_payload
+    }
+
+    // Track whether the last USB read was a short packet (< read_size, and if first_n == 12
+    // it's a split header so data still follows!).
+    let saw_short_end = if is_sentinel {
+        // For sentinel transfers, a split 12-byte header never terminates the stream; otherwise
+        // a packet whose length is not a multiple of mps terminates the transfer.
+        first_n > HEADER_SIZE && mps > 0u64 && (first_n % mps) != 0u64
+    } else {
+        false
+    }
+
+    let need_zlp_check = false
+    let done = match expected_payload {
+        .Some(exp) => {
+            if received >= exp {
+                let total_wire = HEADER_SIZE + exp
+                need_zlp_check = mps > 0u64 && first_n == total_wire && (total_wire % mps) == 0u64
+                true
+            } else {
+                false
+            }
+        }
+        .None => saw_short_end
+    }
+
+    while !done {
+        let want = match expected_payload {
+            .Some(exp) => {
+                let rem = exp - received
+                // Read in multiples of mps up to read_size so libusb never overflows a packet.
+                if rem >= read_size {
+                    read_size
+                } else if mps > 0u64 {
+                    let rounded = ((rem + mps - 1u64) / mps) * mps
+                    if rounded > read_size { read_size } else { rounded }
+                } else {
+                    rem
+                }
+            }
+            .None => read_size
+        }
+        let n = BulkPipe.read_bulk(mut buf.slice_mut(0u64, want), DATA_TIMEOUT_MS)?
+        if n == 0u64 {
+            // ZLP terminates an unknown-length sentinel stream, or signals early end.
+            if expected_payload is .Some(exp) && received < exp {
+                fail .Truncated
+            }
+            done = true
+        } else {
+            if expected_payload is .Some(exp) && n > exp - received {
+                fail .Protocol { message: "Data stream exceeded declared payload length" }
+            }
+            on_chunk(buf.view_of()[0u64..n])?
+            received += n
+            match expected_payload {
+                .Some(exp) => {
+                    if received >= exp {
+                        let total_wire = HEADER_SIZE + exp
+                        // If the last packet ended on an exact mps boundary, device may send a ZLP;
+                        // read_response already skips a leading 0-byte read cleanly.
+                        need_zlp_check = mps > 0u64 && (total_wire % mps) == 0u64 && (n % mps) == 0u64
+                        done = true
+                    }
+                }
+                .None => {
+                    if mps > 0u64 && (n % mps) != 0u64 {
+                        done = true
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = need_zlp_check
+    let resp = read_response(tx_id)?
+    check_response(move resp)?
+}
+
+/// Executes a command with an in-memory OUT data phase (e.g., SendObjectInfo, SetObjectPropValue).
+pub fn trans_send_data(code: u16, tx_id: u32, params: [u32], payload: [u8]) -> Response needs { BulkPipe } fails { PtpError } {
+    send_command(code, tx_id, params)?
+    let total_len = HEADER_SIZE + payload.len()
+    let wire_len: u32 = if total_len >= SIZE_SENTINEL_32.to_u64() {
+        SIZE_SENTINEL_32
+    } else {
+        total_len.to_u32()
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    ContainerHeader.encode(ContainerHeader {
+        length: wire_len
+        kind: CONTAINER_DATA
+        code
+        tx_id
+    }, mut out)
+    out.push_bytes(payload)
+    let raw = std.bytes.Bytes.into_vec(move out)
+    write_all_bulk(raw.view_of(), DATA_TIMEOUT_MS, true)?
+    let resp = read_response(tx_id)?
+    check_response(move resp)?
+}
+
+/// Executes a command with a streaming OUT data phase (e.g., SendObject for arbitrarily large files).
+///
+/// Keeps intermediate bulk OUT writes packet-aligned and emits an explicit trailing ZLP on macOS
+/// when `(12 + total_size) % wMaxPacketSize == 0`.
+pub fn trans_send_stream(
+    code: u16,
+    tx_id: u32,
+    params: [u32],
+    total_size: u64,
+    read_next: (mut [u8]) -> u64 fails E,
+) -> Response needs { BulkPipe } fails { PtpError, E } {
+    send_command(code, tx_id, params)?
+
+    let mps = BulkPipe.max_packet_out().to_u64()
+    let chunk_size = if mps > 0u64 {
+        let mult = STREAM_CHUNK_BYTES / mps
+        if mult > 0u64 { mult * mps } else { mps }
+    } else {
+        STREAM_CHUNK_BYTES
+    }
+
+    let total_wire = HEADER_SIZE + total_size
+    let wire_len: u32 = if total_wire >= SIZE_SENTINEL_32.to_u64() {
+        SIZE_SENTINEL_32
+    } else {
+        total_wire.to_u32()
+    }
+
+    // Write 12-byte header combined with the first chunk so intermediate USB writes stay
+    // aligned to `chunk_size` (a multiple of `mps`).
+    let buf: Vec<u8> = Vec.filled<u8>(chunk_size, 0u8)
+    let hdr_bytes = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    ContainerHeader.encode(ContainerHeader {
+        length: wire_len
+        kind: CONTAINER_DATA
+        code
+        tx_id
+    }, mut hdr_bytes)
+    let hdr_vec = std.bytes.Bytes.into_vec(move hdr_bytes)
+    for i in 0..HEADER_SIZE {
+        buf[i] = hdr_vec[i]
+    }
+
+    let sent_payload: u64 = 0u64
+    let fill = HEADER_SIZE
+    while sent_payload < total_size {
+        let rem = total_size - sent_payload
+        let space = chunk_size - fill
+        let want = if rem < space { rem } else { space }
+        let got = read_next(mut buf.slice_mut(fill, fill + want))?
+        if got == 0u64 {
+            fail .Truncated
+        }
+        fill += got
+        sent_payload += got
+        if fill == chunk_size || sent_payload == total_size {
+            write_all_bulk(buf.view_of()[0u64..fill], DATA_TIMEOUT_MS, false)?
+            fill = 0u64
+        }
+    }
+    if fill > 0u64 {
+        // total_size == 0 case: flush the 12-byte header alone.
+        write_all_bulk(buf.view_of()[0u64..fill], DATA_TIMEOUT_MS, false)?
+    }
+    // Explicit macOS trailing ZLP if total container length is an exact multiple of wMaxPacketSize.
+    if mps > 0u64 && (total_wire % mps) == 0u64 {
+        let empty: [u8] = []
+        let _ = BulkPipe.write_bulk(empty, DATA_TIMEOUT_MS)?
+    }
+
+    let resp = read_response(tx_id)?
+    check_response(move resp)?
+}

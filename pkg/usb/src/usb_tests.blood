@@ -1,0 +1,24 @@
+/// Live libusb-1.0 FFI linkage, context lifecycle, and USB bus scan verification tests.
+namespace usb
+
+test "Android vendor table and USB speed labels" {
+    assert known_android_vendor(0x18D1u16) == .Some("Google")
+    assert known_android_vendor(0x04E8u16) == .Some("Samsung")
+    assert known_android_vendor(0x05ACu16) == .None // Apple
+    assert UsbSpeed.High.label() == "USB 2.0 · 480 Mbps"
+    assert UsbSpeed.Super.label() == "USB 3.2 · 5 Gbps"
+    assert error_label(LIBUSB_ERROR_BUSY).contains("Image Capture")
+}
+
+test "live libusb-1.0 init, USB bus scan, and clean exit on macOS" {
+    provide { std.Unsafe } {
+        provide { LibUsb } {
+            let ctx = init_context()
+            assert ctx != 0u64
+            let found = scan_devices(ctx)
+            // Succeeds cleanly whether 0 or N Android phones are currently attached.
+            assert found.len() < 1000u64
+            exit_context(ctx)
+        }
+    }
+}

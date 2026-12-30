@@ -1,0 +1,338 @@
+/// Keeps an installed release current. A background thread asks the release feed for a newer version,
+/// verifies it, and leaves it beside the running app. Quitting swaps the two.
+///
+/// Only bundles built with an update feed do this (see `scripts/bundle-macos.sh`), so a build from
+/// source never replaces itself. Downloads and signatures go through the tools that ship with macOS,
+/// because Blood's own TLS and crypto packages are not audited yet.
+namespace blood_drain
+
+/// What the window shows about updates.
+@derive(Eq, Show)
+pub enum UpdateState {
+    /// This copy does not update itself.
+    Off
+    Idle
+    Checking
+    Downloading { pub version: str }
+    /// Verified and waiting for the app to quit.
+    Ready { pub version: str }
+}
+
+/// `latest.json` in each release. `scripts/package-release.sh` writes and signs it.
+@derive(std.Json, Eq, Show)
+pub struct UpdateManifest {
+    pub version: str
+    pub url: str
+    pub sha256: str
+    pub min_macos: str
+}
+
+@derive(Eq, Show)
+pub enum UpdateError {
+    Unreachable
+    /// The signature, checksum or contents are not what the release key vouches for.
+    Untrusted
+    /// The app's folder is read-only, as when macOS runs a download from a hidden copy.
+    NotWritable
+    NeedsMacOS { pub version: str }
+    Stopped
+}
+
+/// The installed app this process runs from.
+@derive(Eq, Show)
+pub struct AppHome {
+    pub bundle: str
+    pub version: str
+    pub feed: str
+    pub cache: str
+}
+
+/// A verified bundle next to the installed one, on the same volume so the swap is atomic.
+@derive(Eq, Show)
+pub struct StagedUpdate {
+    pub home: AppHome
+    pub version: str
+    pub folder: str
+    pub bundle: str
+}
+
+pub linear struct Updater {
+    asks: std.sync.Sink<bool>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    thread: std.sys.Thread<Option<StagedUpdate>>
+}
+
+linear struct UpdaterArgs {
+    asks: std.sync.Channel<bool>
+    events: std.sync.Sink<WorkerEvent>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    bundle: str
+    cache: str
+}
+
+priv const FIRST_CHECK_NS: u64 = 4_000_000_000u64
+priv const CHECK_EVERY_NS: u64 = 21_600_000_000_000u64
+
+/// The `.app` that holds `exe`, or none for a bare binary.
+pub fn bundle_of(exe: str) -> Option<str> {
+    let inside = "/Contents/MacOS/"
+    let cut = try { exe.find(inside)? } catch { std.NotFound => return .None }
+    let bundle: view str = exe[0u64..cut]
+    if bundle.ends_with(".app") { .Some(bundle.to_owned()) } else { .None }
+}
+
+/// Starts the updater, reporting through `events`. None when this is not an installed app.
+pub fn spawn_updater(move events: std.sync.Sink<WorkerEvent>) -> Option<Updater> needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let exe = try { std.sys.Process.self_path()? } catch { _ => "" }
+    let .Some(bundle) = bundle_of(exe) else {
+        std.sync.Sink.release(move events)
+        return .None
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let asks = std.sync.Channel.new<bool>(4u64)
+    let ask = asks.sink()
+    let stop = std.sync.Shared.new_atomic(false)
+    let args = UpdaterArgs {
+        asks: move asks
+        events: move events
+        stop: stop.share()
+        bundle
+        cache: std.path.join(home, "Library/Caches/com.blooddrain.app/update")
+    }
+    let started = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("blood-drain-update") }) { move a =>
+        updater_main(move a)
+    }
+    match move started {
+        .Ok(thread) => .Some(Updater { asks: move ask, stop: move stop, thread: move thread })
+        .Err(err) => {
+            let UpdaterArgs { asks: ch, events: ev, stop: flag, .. } = move err.arg
+            std.sync.Channel.release(move ch)
+            std.sync.Sink.release(move ev)
+            std.sync.Shared.release_atomic(move flag)
+            std.sync.Sink.release(move ask)
+            std.sync.Shared.release_atomic(move stop)
+            .None
+        }
+    }
+}
+
+/// Checks now and answers with a toast, whatever the result.
+pub fn Updater.check_now(u: Updater) {
+    let _ = u.asks.try_send(true)
+}
+
+/// Ends the thread, abandoning a download in progress, and hands over what is ready to install.
+pub fn Updater.stop(move u: Updater) -> Option<StagedUpdate> {
+    let Updater { asks, stop, thread } = move u
+    stop.with { a => a.store(true, .Relaxed) }
+    std.sync.Sink.release(move asks)
+    let staged = std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move stop)
+    staged
+}
+
+priv fn updater_main(move a: UpdaterArgs) -> Option<StagedUpdate> needs { std.sys.Fs, std.sys.Process } {
+    let UpdaterArgs { asks, events, stop, bundle, cache } = move a
+    defer std.sync.Channel.release(move asks)
+    defer std.sync.Sink.release(move events)
+    defer std.sync.Shared.release_atomic(move stop)
+
+    let home = AppHome {
+        version: plist_value(bundle, "CFBundleShortVersionString")
+        feed: plist_value(bundle, "BDUpdateFeed")
+        bundle
+        cache
+    }
+    if home.feed.is_empty() || home.version.is_empty() { return .None }
+    let _ = events.try_send(.UpdateChanged { state: .Idle })
+
+    let staged: Option<StagedUpdate> = .None
+    let wait = FIRST_CHECK_NS
+    while !is_flag(stop) {
+        let asked = match asks.recv_timeout(wait) {
+            .Ok(_) => true
+            .Err(.Timeout) => false
+            .Err(.Closed) => break
+        }
+        wait = CHECK_EVERY_NS
+        let have = match staged { .Some(s) => s.version.clone(), .None => home.version.clone() }
+        if asked && staged.is_none() { let _ = events.try_send(.UpdateChanged { state: .Checking }) }
+        let found: Result<Option<UpdateManifest>, UpdateError> = try { .Ok(find_update(home, have, stop)?) } catch { e => .Err(e) }
+        match move found {
+            .Ok(.None) => {
+                if asked && staged.is_none() {
+                    let _ = events.try_send(.Notice { tone: .Success, title: "You have the latest version", detail: "Blood Drain ${home.version}" })
+                }
+            }
+            .Ok(.Some(next)) => {
+                // Staging reuses the folder, so an older staged version is gone from here on.
+                staged = .None
+                let _ = events.try_send(.UpdateChanged { state: .Downloading { version: next.version.clone() } })
+                let ready: Result<StagedUpdate, UpdateError> = try { .Ok(stage_update(home, next, stop)?) } catch { e => .Err(e) }
+                match move ready {
+                    .Ok(s) => { staged = .Some(move s) }
+                    .Err(e) => report_failure(events, e, asked)
+                }
+            }
+            .Err(e) => report_failure(events, e, asked)
+        }
+        let _ = events.try_send(.UpdateChanged { state: match staged {
+            .Some(s) => UpdateState.Ready { version: s.version.clone() }
+            .None => UpdateState.Idle
+        } })
+    }
+    staged
+}
+
+/// Being offline is only worth a word when the user asked. The rest needs something from them.
+priv fn report_failure(events: std.sync.Sink<WorkerEvent>, why: UpdateError, asked: bool) {
+    let (title, detail) = match why {
+        .Stopped => return
+        .Unreachable => {
+            if !asked { return }
+            ("Could not check for updates", "Check your internet connection, then try again.")
+        }
+        .Untrusted => ("An update was not installed", "It could not be verified as a genuine Blood Drain release.")
+        .NotWritable => ("Blood Drain cannot update itself here", "Move it to your Applications folder, then open it again.")
+        .NeedsMacOS { version } => {
+            if !asked { return }
+            ("The next version needs macOS ${version}", "Update macOS to keep getting new versions.")
+        }
+    }
+    let _ = events.try_send(.Notice { tone: .Warning, title, detail })
+}
+
+/// The feed's release if it is newer than `have`. Nothing in the manifest is read before its
+/// signature has been checked against the key inside the installed app.
+pub fn find_update(home: AppHome, have: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<UpdateManifest> needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    try { std.sys.Fs.make_dir_all(home.cache)? } catch { _ => fail .Unreachable }
+    let manifest = std.path.join(home.cache, "latest.json")
+    let signature = std.path.join(home.cache, "latest.json.sig")
+    download(home.feed, manifest, stop)?
+    download("${home.feed}.sig", signature, stop)?
+    let key = std.path.join(home.bundle, "Contents/Resources/update-public.pem")
+    let _ = tool("/usr/bin/openssl", ["dgst", "-sha256", "-verify", key, "-signature", signature, manifest.clone()], stop, .Untrusted)?
+    let next = try {
+        std.json.decode<UpdateManifest>(std.sys.Fs.read_text(manifest)?)?
+    } catch { _ => fail .Untrusted }
+    if !is_newer(next.version, have) { return .None }
+    let macos = tool("/usr/bin/sw_vers", ["-productVersion"], stop, .Unreachable)?
+    if is_newer(next.min_macos, macos.trim()) { fail .NeedsMacOS { version: next.min_macos } }
+    .Some(move next)
+}
+
+/// Downloads `next` and unpacks it beside the installed app.
+pub fn stage_update(home: AppHome, next: UpdateManifest, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> StagedUpdate needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let name = last_path_part(home.bundle)
+    let parent = try { std.path.parent(home.bundle)? } catch { std.NotFound => fail .NotWritable }
+    let folder = std.path.join(parent, ".${name}.update")
+    try {
+        if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+        std.sys.Fs.make_dir_all(folder)?
+    } catch { _ => fail .NotWritable }
+    errdefer discard_folder(folder)
+
+    let zip = std.path.join(home.cache, "update.zip")
+    defer discard_file(zip)
+    download(next.url, zip, stop)?
+    let digest = tool("/usr/bin/openssl", ["dgst", "-sha256", "-r", zip.clone()], stop, .Untrusted)?
+    if next.sha256.len() != 64u64 || !digest.starts_with(next.sha256) { fail .Untrusted }
+    let _ = tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), folder.clone()], stop, .NotWritable)?
+
+    let bundle = std.path.join(folder, "Blood Drain.app")
+    let _ = tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.clone()], stop, .Untrusted)?
+    // A bundle that reports another version would be offered again after every restart.
+    if plist_value(bundle, "CFBundleShortVersionString") != next.version { fail .Untrusted }
+    StagedUpdate { home: home.clone(), version: next.version.clone(), folder, bundle }
+}
+
+/// Swaps the staged bundle with the installed one. The running process keeps its open files, so
+/// this is safe right before exit. False leaves the installed app as it was.
+pub fn install_update(staged: StagedUpdate) -> bool needs { std.sys.Fs, std.sys.Process } {
+    defer discard_folder(staged.folder)
+    // Someone may have replaced the app by hand since it started.
+    if plist_value(staged.home.bundle, "CFBundleShortVersionString") != staged.home.version { return false }
+    try {
+        std.sys.Fs.exchange(staged.bundle, staged.home.bundle)?
+        true
+    } catch { _ => false }
+}
+
+/// Opens `bundle` once this process is gone, so the phone is free for the new one to claim.
+pub fn relaunch_after_exit(bundle: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.1; done; exec /usr/bin/open \"$2\"", "sh", "${std.sys.Process.pid()}", bundle.clone()]
+    let _ = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => ()
+            .Err(kept) => {
+                let std.sys.IoDetachError { child: left, .. } = move kept
+                std.sys.IoChild.abort(move left)
+            }
+        }
+    } catch { _ => () }
+}
+
+/// Compares dotted versions number by number. Anything malformed is never newer.
+pub fn is_newer(candidate: str, than: str) -> bool {
+    let .Some(a) = version_numbers(candidate) else { return false }
+    let .Some(b) = version_numbers(than) else { return false }
+    for i in 0..std.num.max<u64>(a.len(), b.len()) {
+        let x = if i < a.len() { a[i] } else { 0u64 }
+        let y = if i < b.len() { b[i] } else { 0u64 }
+        if x != y { return x > y }
+    }
+    false
+}
+
+priv fn version_numbers(raw: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in raw.split(".") {
+        out.push(try { std.num.parse_u64(part)? } catch { _ => return .None })
+    }
+    .Some(out)
+}
+
+/// A string from the bundle's Info.plist, or "" when it has none.
+priv fn plist_value(bundle: str, key: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/plutil")
+    cmd.args = ["-extract", key.clone(), "raw", "-o", "-", std.path.join(bundle, "Contents/Info.plist")]
+    try { std.sys.Process.run(cmd)?.stdout.trim() } catch { _ => "" }
+}
+
+/// Gives up on a stalled connection, but never on a slow one.
+priv fn download(url: str, to: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Process } fails { UpdateError } {
+    let _ = tool("/usr/bin/curl", [
+        "-fsSL", "--proto", "=https,file", "--proto-redir", "=https", "--connect-timeout", "15",
+        "--speed-limit", "1000", "--speed-time", "60", "-o", to.clone(), url.clone(),
+    ], stop, .Unreachable)?
+}
+
+/// Runs a macOS tool and returns what it printed. Fails with `otherwise` unless it exits with 0,
+/// and kills it as soon as the app wants to quit.
+priv fn tool(program: str, args: [str], stop: std.sync.Shared<std.sync.Atomic<bool>>, otherwise: UpdateError) -> str needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() { cmd.args.push(args[i].clone()) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { _ => fail otherwise.clone() }
+    while true {
+        if is_flag(stop) {
+            std.sys.IoChild.abort(move child)
+            fail .Stopped
+        }
+        let done = try { child.wait_within(50000000u64)?.is_some() } catch { _ => true }
+        if done { break }
+    }
+    let out = try { std.sys.IoChild.close(move child)? } catch { _ => fail otherwise.clone() }
+    if out.status is .Code { code } && code == 0u8 { return out.stdout }
+    fail otherwise.clone()
+}
+
+priv fn discard_folder(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)? } catch { _ => () }
+}
+
+priv fn discard_file(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+}

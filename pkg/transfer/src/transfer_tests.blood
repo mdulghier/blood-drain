@@ -1,0 +1,333 @@
+/// Comprehensive unit & end-to-end resilience tests for transfer engine, journal, and Drain resume.
+namespace transfer
+
+test "filename sanitization blocks path traversal and control bytes" {
+    assert sanitize_filename("../../etc/passwd") == "_.._etc_passwd"
+    assert sanitize_filename("..") == "untitled"
+    assert sanitize_filename(".hidden") == "hidden"
+    assert sanitize_filename("a/b:c\\d.jpg") == "a_b_c_d.jpg"
+    assert sanitize_filename("東京_café.jpg") == "東京_café.jpg"
+    assert format_bytes(5368709120u64) == "5.3 GB"
+    assert format_bytes(48600000u64) == "48.6 MB"
+    assert format_mtp_date("20261229T091422") == "2026-12-29 09:14"
+}
+
+test "gold-standard Drain resilience: disconnect mid-transfer, reconnect, complete with zero loss or .part leaks" {
+    provide { std.sys.MemFs } {
+        let dest = "/mac/Pictures/BloodDrain"
+        let journal_path = "/mac/state/journal.json"
+
+        // Build Demo Phone with 4 camera photos, inject disconnect after ~95 KiB (mid-batch!)
+        let resp = demo.Responder.pixel_demo()
+        resp.faults.disconnect_after_bytes = .Some(95000u64)
+        let shared = std.sync.Shared.new(std.sync.Mutex.new(resp))
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let cancel = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let prog = std.sync.Shared.new_mutex(ProgressSnapshot {})
+        defer std.sync.Shared.release_mutex(move prog)
+
+        let batch_items: Vec<mtp.ObjectInfo> = []
+        let serial = ""
+
+        // Phase 1: Start Drain -> gets interrupted mid-transfer by simulated USB disconnect!
+        provide { demo.DemoPipe(shared.share()) } {
+            let sess = mtp.Session.open()?
+            serial = sess.info.serial_number.clone()
+            let storages = sess.get_storages()?
+            let root = sess.list_children(storages[0].storage_id, ptp.HANDLE_ROOT)?
+            let dcim_h: u32 = 0u32
+            for i in 0..root.len() {
+                if root[i].filename == "DCIM" { dcim_h = root[i].handle }
+            }
+            let dcim = sess.list_children(storages[0].storage_id, dcim_h)?
+            let cam_h = dcim[0].handle
+            let all_cam = sess.list_children(storages[0].storage_id, cam_h)?
+            // Take first 4 photos (~48-61 KiB each -> total ~200 KiB, disconnect hits after 1-2 files)
+            for i in 0..4u64 {
+                batch_items.push(all_cam[i].clone())
+            }
+
+            let j = Journal.load(journal_path)
+            let r1 = run_download_batch(
+                mut sess,
+                serial,
+                batch_items.view_of(),
+                dest,
+                true,
+                .Rename,
+                true,
+                mut j,
+                .Some(journal_path.clone()),
+                cancel,
+                prog,
+            )
+
+            assert r1.disconnected
+            assert r1.copied_count >= 1u64
+            assert r1.copied_count < 4u64
+            assert r1.remaining_count == 4u64 - r1.copied_count
+        }
+
+        // Verify ZERO stray .part files exist anywhere in /mac/Pictures/BloodDrain/2026/12!
+        let month_dir = "/mac/Pictures/BloodDrain/2026/12"
+        let mid_entries = std.sys.Fs.list(month_dir)?
+        for i in 0..mid_entries.len() {
+            assert !mid_entries[i].name.ends_with(".blood-drain.part")
+        }
+
+        // Phase 2: Reconnect USB cable (clear disconnect fault) and re-run Drain!
+        shared.with_mutex { mut r =>
+            r.faults.disconnect_after_bytes = .None
+            r.reconnect()
+        }
+
+        let final_verified: Vec<VerifiedOrigin> = []
+        provide { demo.DemoPipe(shared.share()) } {
+            let sess = mtp.Session.open()?
+            let j2 = Journal.load(journal_path)
+            let r2 = run_download_batch(
+                mut sess,
+                serial,
+                batch_items.view_of(),
+                dest,
+                true,
+                .Rename,
+                true,
+                mut j2,
+                .Some(journal_path.clone()),
+                cancel,
+                prog,
+            )
+
+            assert !r2.disconnected
+            assert r2.failed_count == 0u64
+            assert r2.skipped_count + r2.copied_count == 4u64
+            assert r2.skipped_count >= 1u64
+            assert r2.copied_count >= 1u64
+            final_verified = move r2.verified
+
+            // Phase 3: Prove every single one of the 4 files landed cleanly with exact size,
+            // zero duplicates, zero .part files, and ALL 4 originals still intact on phone!
+            let final_entries = std.sys.Fs.list(month_dir)?
+            assert final_entries.len() == 4u64
+            for i in 0..4u64 {
+                let p = std.path.join(month_dir, batch_items[i].filename)
+                let st = std.sys.Fs.stat(p)?
+                assert st.len == batch_items[i].size
+                // Original still untouched on phone!
+                let remote = sess.get_object_info(batch_items[i].handle)?
+                assert remote.filename == batch_items[i].filename
+            }
+
+            // Phase 4: Explicit user "Free up space" deletes ONLY verified originals!
+            let (deleted, skipped) = verify_and_free_space(mut sess, final_verified.view_of())
+            assert deleted == final_verified.len()
+            assert skipped == 0u64
+            sess.close()
+        }
+    }
+}
+
+test "upload Mac file to Android over DemoPipe streams cleanly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mac")?
+        let local = "/mac/notes.txt"
+        let content = std.bytes.of_str("Hello Android from pure Blood Drain!")
+        std.sys.Fs.write(local, content.clone())?
+
+        let shared = std.sync.Shared.new(std.sync.Mutex.new(demo.Responder.pixel_demo()))
+        defer std.sync.Shared.release_mutex(move shared)
+        let cancel = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let prog = std.sync.Shared.new_mutex(ProgressSnapshot {})
+        defer std.sync.Shared.release_mutex(move prog)
+
+        provide { demo.DemoPipe(shared.share()) } {
+            let sess = mtp.Session.open()?
+            let storages = sess.get_storages()?
+            let h = upload_one_stream(mut sess, local, storages[0].storage_id, ptp.HANDLE_ROOT, cancel) { _, _ => {} }?
+            assert h != 0u32
+            let info = sess.get_object_info(h)?
+            assert info.filename == "notes.txt"
+            assert info.size == content.len()
+            sess.close()
+        }
+    }
+}
+
+test "safety guards: delete_object refuses 0xFFFFFFFF and free-space refuses tampered or directory targets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mac/out")?
+        let shared = std.sync.Shared.new(std.sync.Mutex.new(demo.Responder.pixel_demo()))
+        defer std.sync.Shared.release_mutex(move shared)
+        let cancel = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+
+        provide { demo.DemoPipe(shared.share()) } {
+            let sess = mtp.Session.open()?
+
+            // 1. Reserved PTP delete-all handle 0xFFFFFFFF MUST be hard-rejected!
+            let refused_all = try {
+                sess.delete_object(0xFFFFFFFFu32)?
+                false
+            } catch {
+                ptp.PtpError.Response { code: 0x2009u16, .. } => true
+                _ => false
+            }
+            assert refused_all
+
+            // 2. Download a photo, then tamper with the Mac copy -> verify_and_free_space MUST refuse to delete!
+            let storages = sess.get_storages()?
+            let root = sess.list_children(storages[0].storage_id, ptp.HANDLE_ROOT)?
+            let dcim_h: u32 = 0u32
+            for i in 0..root.len() { if root[i].filename == "DCIM" { dcim_h = root[i].handle } }
+            let dcim = sess.list_children(storages[0].storage_id, dcim_h)?
+            let cam = sess.list_children(storages[0].storage_id, dcim[0].handle)?
+            let photo = cam[0].clone()
+
+            let out = download_one_atomic(mut sess, photo.clone(), "/mac/out", false, .Rename, cancel) { _, _ => {} }?
+            let (dest_path, digest_hex) = match move out {
+                .Copied { dest_path, digest_hex, .. } => (dest_path, digest_hex)
+                _ => { assert false; return }
+            }
+
+            // Tamper with 1 byte of the Mac copy (same length, corrupted content!)
+            let corrupted = std.sys.Fs.read(dest_path)?
+            corrupted[0] = corrupted[0] ^ 0xFFu8
+            std.sys.Fs.write(dest_path, corrupted)?
+
+            let origin = VerifiedOrigin {
+                handle: photo.handle
+                filename: photo.filename.clone()
+                size: photo.size
+                dest_path: dest_path.clone()
+                digest_hex: digest_hex.clone()
+            }
+            let (del1, skip1) = verify_and_free_space(mut sess, [origin.clone()])
+            assert del1 == 0u64
+            assert skip1 == 1u64
+
+            // Replace file with a directory at the same path -> MUST still refuse!
+            std.sys.Fs.remove(dest_path)?
+            std.sys.Fs.make_dir_all(dest_path)?
+            let (del2, skip2) = verify_and_free_space(mut sess, [origin])
+            assert del2 == 0u64
+            assert skip2 == 1u64
+
+            // Original is STILL safe on the Android device!
+            let still_there = sess.get_object_info(photo.handle)?
+            assert still_there.filename == photo.filename
+            sess.close()
+        }
+    }
+}
+
+test "incremental backup mirrors folders, skips unchanged on second run, and syncs only deltas" {
+    let shared = std.sync.Shared.new_mutex(demo.Responder.pixel_demo())
+    defer std.sync.Shared.release_mutex(move shared)
+    let cancel = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let progress = std.sync.Shared.new_mutex(ProgressSnapshot {})
+    defer std.sync.Shared.release_mutex(move progress)
+
+    provide { std.sys.MemFs, demo.DemoPipe(shared.share()) } {
+        let sess = mtp.Session.open()?
+        let storages = sess.get_storages()?
+        let serial = sess.info.serial_number.clone()
+
+        // Remove the synthetic 5 GiB movie from this in-memory test instance so MemFs runs fast.
+        let root0 = sess.list_children(storages[0].storage_id, ptp.HANDLE_ROOT)?
+        for i in 0..root0.len() {
+            if root0[i].filename == "Movies" {
+                let movies = sess.list_children(storages[0].storage_id, root0[i].handle)?
+                for m in 0..movies.len() {
+                    if movies[m].size > 100000000u64 {
+                        sess.delete_object(movies[m].handle)?
+                    }
+                }
+            }
+        }
+
+        let journal = Journal.empty()
+        let backup_root = "/mac/backup/Pixel10"
+        let jpath = "/mac/backup/journal.json"
+
+        // Run 1: initial incremental scan finds all user files across nested folders
+        let plan1 = scan_incremental_backup(
+            mut sess,
+            storages.view_of(),
+            serial,
+            backup_root,
+            .AllUserFolders,
+            journal,
+            cancel,
+        )
+        assert plan1.new_files >= 10u64
+        assert plan1.updated_files == 0u64
+        assert plan1.unchanged_count == 0u64
+
+        let rec1 = run_incremental_backup(
+            mut sess,
+            serial,
+            plan1.clone(),
+            mut journal,
+            .Some(jpath.clone()),
+            cancel,
+            progress,
+        )
+        assert rec1.copied_count == plan1.new_files
+        assert rec1.failed_count == 0u64
+        assert !rec1.disconnected
+        // Verify exact nested folder structure was preserved on Mac
+        assert std.sys.Fs.exists("${backup_root}/DCIM/Camera/PXL_20261229_091422.jpg")?
+        assert std.sys.Fs.exists("${backup_root}/SD Card/Trips/Japan_2026/東京_渋谷_night.jpg")?
+        assert std.sys.Fs.exists("${backup_root}/Documents/FieldNotes_2026.txt")?
+
+        // Run 2: reload persisted journal -> scan MUST report 0 new, 0 updated, ALL unchanged!
+        let journal2 = Journal.load(jpath)
+        let plan2 = scan_incremental_backup(
+            mut sess,
+            storages.view_of(),
+            serial,
+            backup_root,
+            .AllUserFolders,
+            journal2,
+            cancel,
+        )
+        assert plan2.new_files == 0u64
+        assert plan2.updated_files == 0u64
+        assert plan2.unchanged_count == rec1.copied_count
+
+        // Run 3: remove 1 local backed-up file and corrupt size of 1 local file -> scan detects ONLY those 2!
+        std.sys.Fs.remove("${backup_root}/Documents/FieldNotes_2026.txt")?
+        std.sys.Fs.write("${backup_root}/DCIM/Camera/PXL_20261229_091422.jpg", [1u8, 2u8, 3u8])?
+        let plan3 = scan_incremental_backup(
+            mut sess,
+            storages.view_of(),
+            serial,
+            backup_root,
+            .AllUserFolders,
+            journal2,
+            cancel,
+        )
+        assert plan3.new_files == 1u64
+        assert plan3.updated_files == 1u64
+        assert plan3.unchanged_count == rec1.copied_count - 2u64
+
+        let rec3 = run_incremental_backup(
+            mut sess,
+            serial,
+            plan3,
+            mut journal2,
+            .Some(jpath.clone()),
+            cancel,
+            progress,
+        )
+        assert rec3.copied_count == 2u64
+        assert rec3.skipped_count == rec1.copied_count - 2u64
+        assert std.sys.Fs.exists("${backup_root}/Documents/FieldNotes_2026.txt")?
+        sess.close()
+    }
+}

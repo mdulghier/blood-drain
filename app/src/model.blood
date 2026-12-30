@@ -1,0 +1,565 @@
+/// Application state, smart views, selection, Drain planning, and UI messages.
+namespace blood_drain
+
+/// Active device connection or diagnostic state.
+@derive(Eq, Show)
+pub enum ConnState {
+    Scanning
+    NoDevice
+    ChargingOnly { pub name: str, pub vendor: str }
+    InterfaceBusy { pub name: str }
+    Connected {
+        pub is_demo: bool
+        pub model: str
+        pub manufacturer: str
+        pub serial: str
+        pub android_ver: str
+        pub speed_label: str
+    }
+}
+
+/// Sidebar destination. `New` is what a Drain would copy; the rest browse the phone.
+@derive(Copy, Eq, Show)
+pub enum NavSection {
+    New
+    Recent
+    Photos
+    Videos
+    Screenshots
+    Downloads
+    Documents
+    Storage { pub storage_id: u32 }
+}
+
+pub fn NavSection.title(sec: NavSection) -> str {
+    match sec {
+        .New => "New"
+        .Recent => "Everything"
+        .Photos => "Photos"
+        .Videos => "Videos"
+        .Screenshots => "Screenshots"
+        .Downloads => "Downloads"
+        .Documents => "Documents"
+        .Storage { .. } => "Storage"
+    }
+}
+
+pub fn NavSection.icon(sec: NavSection) -> str {
+    match sec {
+        .New => "sparkles"
+        .Recent => "square.stack"
+        .Photos => "photo"
+        .Videos => "film"
+        .Screenshots => "camera.viewfinder"
+        .Downloads => "arrow.down.circle"
+        .Documents => "doc.text"
+        .Storage { .. } => "internaldrive"
+    }
+}
+
+/// Sidebar order, which is also `⌘1` to `⌘7`.
+pub fn library() -> [NavSection; 7] {
+    [.New, .Recent, .Photos, .Videos, .Screenshots, .Downloads, .Documents]
+}
+
+/// What a click does to the selection: replace it, toggle one file, or extend from the anchor.
+@derive(Copy, Eq, Show)
+pub enum Pick { Only, Toggle, Range }
+
+@derive(Copy, Eq, Show)
+pub enum Step { Left, Right, Up, Down }
+
+/// The open pop-up menu and where its corner goes, in window points.
+@derive(Copy, Eq, Show)
+pub enum Menu {
+    None
+    File { pub handle: u32, pub x: f32, pub y: f32 }
+    Sort { pub x: f32, pub y: f32 }
+    Device { pub x: f32, pub y: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewMode { Grid, List }
+
+@derive(Copy, Eq, Show)
+pub enum SortBy { DateDesc, NameAsc, SizeDesc, KindAsc }
+
+/// Breadcrumb entry for folder navigation.
+@derive(Eq, Show)
+pub struct Crumb {
+    pub handle: u32
+    pub name: str
+}
+
+/// Indexed device file/folder item enriched with display context and import status.
+@derive(Eq, Show)
+pub struct CatalogItem {
+    pub info: mtp.ObjectInfo
+    pub storage_name: str
+    pub folder_label: str
+    pub imported: bool
+}
+
+/// Concrete pre-flight Drain review summary ("14 new items · 1.8 GB · ~22 s").
+@derive(Eq, Show)
+pub struct DrainPlan {
+    pub new_photos: u64 = 0u64
+    pub new_videos: u64 = 0u64
+    pub new_screenshots: u64 = 0u64
+    pub new_downloads: u64 = 0u64
+    pub skipped_imported: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub items: Vec<mtp.ObjectInfo> = []
+}
+
+pub fn DrainPlan.total_new(p: DrainPlan) -> u64 {
+    p.items.len()
+}
+
+/// Active modal dialog overlay.
+@derive(Eq, Show)
+pub enum Modal {
+    None
+    DrainReview
+    BackupSync
+    FreeSpaceConfirm
+    NewFolder
+    Rename { pub handle: u32, pub old_name: str }
+    DeleteConfirm { pub handles: Vec<u32> }
+    FaultLab
+}
+
+/// All user and worker messages handled by `update`.
+@derive(Eq, Show)
+pub enum Msg {
+    // Device lifecycle
+    ScanUsb
+    ConnectDemo
+    DisconnectDevice
+    ReconnectDemo
+    // Navigation & view controls
+    SelectNav { pub section: NavSection }
+    JumpCrumb { pub index: u64 }
+    GoParent
+    GoBack
+    SetViewMode { pub mode: ViewMode }
+    SetSort { pub sort: SortBy }
+    SearchChanged { pub query: str }
+    FocusSearch
+    /// Return or Down in the search field: carry on from the first result.
+    LeaveSearch
+    ToggleTheme
+    ToggleInspector
+    Refresh
+    // Selection, keyboard cursor & menus
+    ClickItem { pub handle: u32, pub pick: Pick }
+    OpenItem { pub handle: u32 }
+    RevealItem { pub handle: u32 }
+    MoveCursor { pub step: Step, pub extend: bool }
+    /// Return: open the folder, copy the selection, or review the Drain.
+    Primary
+    ClickAway
+    OpenMenu { pub menu: Menu }
+    CloseMenu
+    SelectAll
+    ClearSelection
+    // Destination & macOS desktop actions
+    PickDestFolder
+    RevealDestInFinder
+    RevealPathInFinder { pub path: str }
+    ToggleOrganizeByDate
+    CycleConflictPolicy
+    // Command palette
+    OpenPalette
+    ClosePalette
+    PaletteQuery { pub query: str }
+    PaletteMove { pub down: bool }
+    PaletteRun
+    // Transfers & Drain
+    OpenDrainModal
+    StartDrain
+    OpenBackupModal
+    PickBackupFolder
+    RevealBackupInFinder
+    SetBackupScope { pub scope: transfer.SyncScope }
+    RescanBackup
+    StartBackup
+    CopySelectedToMac
+    SendFilesToPhone
+    CancelTransfer
+    DismissReceipt
+    /// Close the Drain sheet and its receipt together.
+    FinishDrain
+    OpenFreeSpaceConfirm
+    ConfirmFreeSpace
+    // File management on Android
+    OpenNewFolderModal
+    OpenRenameModal { pub handle: u32 }
+    OpenDeleteSelected
+    ModalInputChanged { pub value: str }
+    SubmitModal
+    CloseModal
+    // Demo Fault Lab (interactive resilience demo!)
+    OpenFaultLab
+    ToggleFaultDisconnect
+    ToggleFaultSplitHeaders
+    ToggleFaultNoPropList
+    // Updates
+    CheckForUpdates
+    RestartToUpdate
+    // Toasts & periodic timer
+    DismissToast { pub id: u64 }
+    Tick
+    Quit
+}
+
+/// Complete UI state owned by the main thread.
+pub struct AppState {
+    pub dark: bool = true
+    pub conn: ConnState = .Scanning
+    pub storages: Vec<mtp.StorageInfo> = []
+    pub active_storage: u32 = 0u32
+    pub nav: NavSection = .New
+    /// False until the user picks a destination, so the first catalog can choose a useful one.
+    pub nav_chosen: bool = false
+    pub view_mode: ViewMode = .Grid
+    pub sort_by: SortBy = .DateDesc
+    pub search: str = ""
+    /// Smart-view catalog (all media & common folders indexed once on connect).
+    pub catalog: Vec<CatalogItem> = []
+    /// Direct children of the currently open folder when `nav` is `.Storage`.
+    pub folder_items: Vec<CatalogItem> = []
+    pub crumbs: Vec<Crumb> = []
+    pub loading: bool = false
+    /// `visible_items` as of the last change; drawing, navigation and thumbnails all read this.
+    pub items: Vec<CatalogItem> = []
+    /// Files per `library()` entry.
+    pub counts: [u64; 7] = [0u64; 7]
+    /// Selected object handles (stable across sort/filter, never row index!).
+    pub selected: Vec<u32> = []
+    /// Keyboard cursor, and the fixed end of a shift-selection.
+    pub cursor: Option<u32> = .None
+    pub anchor: Option<u32> = .None
+    pub inspector_open: bool = false
+    pub menu: Menu = .None
+    pub palette_open: bool = false
+    pub palette_query: str = ""
+    pub palette_ix: u64 = 0u64
+    /// Window size and the content's scroll offset, fed back by the runner after each turn.
+    pub win_w: f32 = WIN_W
+    pub win_h: f32 = WIN_H
+    pub scroll_y: f32 = 0.0
+    /// Bumped to give the content a fresh scroll container, which starts at the top.
+    pub view_gen: u64 = 0u64
+    /// Scroll offsets the runner should apply to keep the keyboard cursor on screen.
+    pub scroll_to: Option<f32> = .None
+    pub palette_scroll_y: f32 = 0.0
+    pub palette_scroll_to: Option<f32> = .None
+    /// Today as `YYYYMMDD` in the Mac's time zone.
+    pub today: u64 = 0u64
+    /// True once the window has real glass behind it for the sidebar to show.
+    pub glass: bool = false
+    /// Uploaded Metal GPU thumbnail textures keyed by MTP object handle.
+    pub thumb_ids: Map<u32, ui.ImageId> = Map.new()
+    pub thumb_requested: Set<u32> = Set.new()
+    /// Upload order, oldest first, for evicting textures that scrolled far away.
+    pub thumb_order: Vec<u32> = []
+    pub pending_release_images: Vec<ui.ImageId> = []
+    /// Monotonic device session generation (invalidates stale receipts & destructive ops).
+    pub session_gen: u64 = 0u64
+    /// Destination preferences on Mac.
+    pub dest_dir: str = ""
+    pub organize_by_date: bool = true
+    pub conflict_policy: transfer.ConflictPolicy = .Rename
+    /// Incremental folder backup / sync configuration & live dry-run plan.
+    pub backup_dir: str = ""
+    pub backup_scope: transfer.SyncScope = .AllUserFolders
+    pub sync_plan: Option<transfer.SyncPlan> = .None
+    pub sync_scanning: bool = false
+    /// Transfer progress, sparkline samples, monotonic clock timestamp, and verified receipt.
+    pub progress: transfer.ProgressSnapshot = transfer.ProgressSnapshot {}
+    pub speed_samples: Vec<f32> = []
+    pub last_sample_bytes: u64 = 0u64
+    pub last_sample_ns: u64 = 0u64
+    pub receipt: Option<transfer.TransferReceipt> = .None
+    /// Drain review plan computed from catalog vs journal.
+    pub drain_plan: DrainPlan = DrainPlan {}
+    pub modal: Modal = .None
+    pub modal_input: str = ""
+    pub toasts: ui.kit.ToastQueue = ui.kit.ToastQueue.new()
+    pub update: UpdateState = .Off
+    /// Set when the app should quit, install the update and open again.
+    pub restarting: bool = false
+    /// Demo Fault Lab flags mirrored for UI toggles.
+    pub fault_disconnect_mid: bool = false
+    pub fault_split_headers: bool = false
+    pub fault_no_prop_list: bool = false
+    /// Pending side-effect queue consumed by `main.blood` after `update` (keeps `update` pure & testable!).
+    pub pending_actions: Vec<AppAction> = []
+}
+
+/// High-level side-effect actions emitted by `update` and executed by the Runner loop.
+@derive(Eq, Show)
+pub enum AppAction {
+    ScanUsb
+    ConnectDemo
+    Disconnect
+    ReconnectDemo
+    BrowseFolder { pub storage_id: u32, pub parent: u32 }
+    RefreshAll
+    RequestThumb { pub handle: u32 }
+    StartDownload {
+        pub items: Vec<mtp.ObjectInfo>
+        pub dest_dir: str
+        pub organize_by_date: bool
+        pub policy: transfer.ConflictPolicy
+        pub skip_journal: bool
+    }
+    CancelTransfer
+    PickDestFolder
+    PickBackupFolder
+    ScanBackup { pub backup_dir: str, pub scope: transfer.SyncScope }
+    StartBackup { pub plan: transfer.SyncPlan }
+    PickUploadFiles { pub storage_id: u32, pub parent: u32 }
+    RevealInFinder { pub path: str }
+    CreateFolder { pub session_gen: u64, pub storage_id: u32, pub parent: u32, pub name: str }
+    RenameObject { pub session_gen: u64, pub handle: u32, pub new_name: str }
+    DeleteObjects { pub session_gen: u64, pub handles: Vec<u32> }
+    FreeSpace { pub session_gen: u64, pub verified: Vec<transfer.VerifiedOrigin> }
+    UpdateDemoFaults { pub disconnect_mid: bool, pub split_headers: bool, pub no_prop_list: bool }
+    SavePrefs { pub serial: str, pub dest_dir: str, pub organize_by_date: bool, pub backup_dir: str, pub backup_scope: str }
+    CheckForUpdates
+}
+
+pub fn AppState.is_selected(s: AppState, handle: u32) -> bool {
+    for i in 0..s.selected.len() {
+        if s.selected[i] == handle { return true }
+    }
+    false
+}
+
+pub fn AppState.index_of(s: AppState, handle: Option<u32>) -> Option<u64> {
+    let .Some(h) = handle else { return .None }
+    for i in 0..s.items.len() {
+        if s.items[i].info.handle == h { return .Some(i) }
+    }
+    .None
+}
+
+/// Applies a click the way Finder does: plain replaces, `⌘` toggles, `⇧` extends from the anchor.
+pub fn AppState.pick(mut s: AppState, handle: u32, how: Pick) {
+    s.cursor = .Some(handle)
+    match how {
+        .Only => {
+            s.selected = [handle]
+            s.anchor = .Some(handle)
+        }
+        .Toggle => {
+            s.anchor = .Some(handle)
+            for i in 0..s.selected.len() {
+                if s.selected[i] == handle {
+                    let _ = s.selected.try_remove(i)
+                    return
+                }
+            }
+            s.selected.push(handle)
+        }
+        .Range => {
+            let .Some(to) = s.index_of(.Some(handle)) else { return }
+            let from = match s.index_of(s.anchor) { .Some(i) => i, .None => to }
+            if s.anchor is .None { s.anchor = .Some(handle) }
+            let lo = std.num.min<u64>(from, to)
+            let hi = std.num.max<u64>(from, to)
+            s.selected.clear()
+            for i in lo..(hi + 1u64) { s.selected.push(s.items[i].info.handle) }
+        }
+    }
+}
+
+pub fn AppState.find_item(s: AppState, handle: u32) -> Option<CatalogItem> {
+    for i in 0..s.folder_items.len() {
+        if s.folder_items[i].info.handle == handle {
+            return .Some(s.folder_items[i].clone())
+        }
+    }
+    for i in 0..s.catalog.len() {
+        if s.catalog[i].info.handle == handle {
+            return .Some(s.catalog[i].clone())
+        }
+    }
+    .None
+}
+
+/// Counts items for each smart view badge in the sidebar.
+pub fn count_smart_view(catalog: [CatalogItem], sec: NavSection) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..catalog.len() {
+        if matches_nav(catalog[i], sec) { n += 1u64 }
+    }
+    n
+}
+
+pub fn matches_nav(item: CatalogItem, sec: NavSection) -> bool {
+    let o = item.info
+    match sec {
+        .New => drainable(item) && !item.imported
+        .Recent => !o.is_folder()
+        .Photos => o.is_image() && item.folder_label != "Screenshots"
+        .Videos => o.is_video()
+        .Screenshots => item.folder_label == "Screenshots"
+        .Downloads => item.folder_label == "Download"
+        .Documents => !o.is_folder() && !o.is_image() && !o.is_video()
+        .Storage { storage_id } => o.storage_id == storage_id
+    }
+}
+
+/// Recomputes everything derived from the catalog, folder, filter and sort. Runs after each
+/// message, so `draw` never sorts or counts.
+pub fn refresh_view(mut s: AppState) {
+    s.items = visible_items(s)
+    let sections = library()
+    for i in 0..7u64 { s.counts[i] = count_smart_view(s.catalog.view_of(), sections[i]) }
+}
+
+/// Returns the currently visible, filtered, and sorted items for the active view.
+pub fn visible_items(s: AppState) -> Vec<CatalogItem> {
+    let source: Vec<CatalogItem> = []
+    if s.nav is .Storage { .. } {
+        for i in 0..s.folder_items.len() {
+            source.push(s.folder_items[i].clone())
+        }
+    } else {
+        for i in 0..s.catalog.len() {
+            if matches_nav(s.catalog[i], s.nav) {
+                source.push(s.catalog[i].clone())
+            }
+        }
+    }
+
+    // Apply instant fuzzy filter when search query is non-empty!
+    let filtered: Vec<CatalogItem> = []
+    let q = s.search.trim()
+    if q.is_empty() {
+        filtered = move source
+    } else {
+        let matcher = fuzzy.Matcher.new(.Smart)
+        let q_bytes: [u8] = q
+        for item in move source {
+            let name_bytes: [u8] = item.info.filename
+            let folder_bytes: [u8] = item.folder_label
+            if matcher.score_only(q_bytes, name_bytes).is_some()
+                || matcher.score_only(q_bytes, folder_bytes).is_some()
+            {
+                filtered.push(move item)
+            }
+        }
+    }
+
+    // Folders always group ahead of files in Storage browse mode; then apply active sort key.
+    let sort_key = s.sort_by
+    filtered.sort_by { a, b =>
+        let af = a.info.is_folder()
+        let bf = b.info.is_folder()
+        if af && !bf { return std.Ordering.Less }
+        if !af && bf { return std.Ordering.Greater }
+        match sort_key {
+            SortBy.DateDesc => {
+                let da = if !a.info.capture_date.is_empty() { a.info.capture_date } else { a.info.modified_date }
+                let db = if !b.info.capture_date.is_empty() { b.info.capture_date } else { b.info.modified_date }
+                db.cmp(da)
+            }
+            SortBy.NameAsc => std.text.ascii_lower_str(a.info.filename).cmp(std.text.ascii_lower_str(b.info.filename))
+            SortBy.SizeDesc => b.info.size.cmp(a.info.size)
+            SortBy.KindAsc => ptp.format_label(a.info.format).cmp(ptp.format_label(b.info.format))
+        }
+    }
+    filtered
+}
+
+/// Whether a Drain takes this file: photos, videos under 4 GB, and downloads. Anything else is
+/// copied by selecting it.
+pub fn drainable(it: CatalogItem) -> bool {
+    if it.info.is_folder() { return false }
+    it.info.is_image()
+        || (it.info.is_video() && it.info.size < 4000000000u64)
+        || it.folder_label == "Download"
+        || it.folder_label == "Downloads"
+}
+
+/// Computes the concrete pre-flight Drain plan from every `drainable` file.
+pub fn compute_drain_plan(catalog: [CatalogItem]) -> DrainPlan {
+    let plan = DrainPlan {}
+    for i in 0..catalog.len() {
+        let it = catalog[i]
+        if !drainable(it) { continue }
+        if it.imported {
+            plan.skipped_imported += 1u64
+            continue
+        }
+        if it.folder_label == "Screenshots" {
+            plan.new_screenshots += 1u64
+        } else if it.info.is_image() {
+            plan.new_photos += 1u64
+        } else if it.info.is_video() {
+            plan.new_videos += 1u64
+        } else {
+            plan.new_downloads += 1u64
+        }
+        plan.total_bytes += it.info.size
+        plan.items.push(it.info.clone())
+    }
+    plan
+}
+
+/// Selected items in view order, wherever they were picked.
+pub fn selected_items(s: AppState) -> Vec<CatalogItem> {
+    let want: Set<u32> = Set.new()
+    for i in 0..s.selected.len() { let _ = want.insert(s.selected[i]) }
+    let out: Vec<CatalogItem> = []
+    for i in 0..s.items.len() {
+        if want.contains(s.items[i].info.handle) {
+            out.push(s.items[i].clone())
+            let _ = want.remove(s.items[i].info.handle)
+        }
+    }
+    // A search or sort can hide part of a selection without dropping it.
+    for i in 0..s.catalog.len() {
+        if want.contains(s.catalog[i].info.handle) { out.push(s.catalog[i].clone()) }
+    }
+    out
+}
+
+/// Selected files (not folders) and their total size.
+pub fn selection_stats(s: AppState) -> (u64, u64) {
+    let picked = selected_items(s)
+    let count: u64 = 0u64
+    let bytes: u64 = 0u64
+    for i in 0..picked.len() {
+        if picked[i].info.is_folder() { continue }
+        count += 1u64
+        if !picked[i].info.size_unknown { bytes += picked[i].info.size }
+    }
+    (count, bytes)
+}
+
+/// Collects non-folder `mtp.ObjectInfo`s for the current selection.
+pub fn selected_file_objects(s: AppState) -> Vec<mtp.ObjectInfo> {
+    let out: Vec<mtp.ObjectInfo> = []
+    for it in move selected_items(s) {
+        if !it.info.is_folder() { out.push(it.info.clone()) }
+    }
+    out
+}
+
+/// Shortens a Mac path like `/Users/markus/Pictures/Blood Drain` to `~/Pictures/Blood Drain`.
+pub fn short_mac_path(path: str) -> str {
+    if path.starts_with("/Users/") {
+        let rest: view str = path[7u64..path.len()]
+        let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound => .None }
+        if slash is .Some(ix) {
+            let tail: view str = rest[ix..rest.len()]
+            return "~${tail.to_owned()}"
+        }
+    }
+    path.clone()
+}

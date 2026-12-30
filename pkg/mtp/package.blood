@@ -1,0 +1,8 @@
+/// Pure-Blood MTP 1.1 session, object metadata, streaming transfer, and quirks negotiation.
+Package {
+    name: "mtp"
+    caps: []
+    deps: [
+        Dep { name: "ptp" }
+    ]
+}

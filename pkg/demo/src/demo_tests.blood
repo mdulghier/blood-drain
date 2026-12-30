@@ -1,0 +1,118 @@
+/// End-to-end wire-level integration tests for MTP session + Demo Phone responder + fault injection.
+namespace demo
+
+test "full MTP session over binary DemoPipe: storages, folders, Unicode, 5GB 64-bit size, thumbnails" {
+    let shared = std.sync.Shared.new(std.sync.Mutex.new(Responder.pixel_demo()))
+    defer std.sync.Shared.release_mutex(move shared)
+
+    provide { DemoPipe(shared.share()) } {
+        let sess = mtp.Session.open()?
+        assert sess.info.model == "Pixel 10 Pro"
+        assert sess.info.serial_number == "DEMO-PIXEL10-9F42"
+        assert sess.quirks.has_prop_list
+        assert sess.quirks.has_partial_object_64
+
+        let storages = sess.get_storages()?
+        assert storages.len() == 2u64
+        assert storages[0].description == "Internal shared storage"
+        assert storages[1].description == "SD Card"
+
+        // Navigate Internal -> DCIM -> Camera
+        let root_items = sess.list_children(storages[0].storage_id, ptp.HANDLE_ROOT)?
+        let dcim_h: u32 = 0u32
+        let movies_h: u32 = 0u32
+        for i in 0..root_items.len() {
+            if root_items[i].filename == "DCIM" { dcim_h = root_items[i].handle }
+            if root_items[i].filename == "Movies" { movies_h = root_items[i].handle }
+        }
+        assert dcim_h != 0u32
+        assert movies_h != 0u32
+
+        let dcim_children = sess.list_children(storages[0].storage_id, dcim_h)?
+        assert dcim_children.len() == 1u64
+        assert dcim_children[0].filename == "Camera"
+
+        let cam_items = sess.list_children(storages[0].storage_id, dcim_children[0].handle)?
+        assert cam_items.len() >= 10u64
+
+        // Verify Unicode filename and real decodable JPEG thumbnail!
+        let found_unicode = false
+        let thumb_handle: u32 = 0u32
+        for i in 0..cam_items.len() {
+            if cam_items[i].filename == "café_espresso_morning.jpg" {
+                found_unicode = true
+                thumb_handle = cam_items[i].handle
+            }
+        }
+        assert found_unicode
+        let .Some(thumb_jpg) = sess.get_thumb(thumb_handle)? else {
+            assert false
+            return
+        }
+        let decoded = image.decode(thumb_jpg.view_of(), image.Caps.default())?
+        assert decoded.w == 240u32
+        assert decoded.h == 180u32
+
+        // Verify 5 GiB video resolves true 64-bit ObjectSize (0xDC04) & GetPartialObject64 > 4 GiB!
+        let movie_items = sess.list_children(storages[0].storage_id, movies_h)?
+        assert movie_items.len() == 1u64
+        assert movie_items[0].size == 5368709120u64
+        let tail = sess.download_partial_object(movie_items[0].handle, 5000000000u64, 1024u32)?
+        assert tail.len() == 1024u64
+
+        sess.close()
+    }
+}
+
+test "upload, mkdir, rename, delete, split headers, and GetObjectPropList fallback" {
+    let r = Responder.pixel_demo()
+    r.faults.split_headers = true
+    r.faults.disable_prop_list = true
+    let shared = std.sync.Shared.new(std.sync.Mutex.new(r))
+    defer std.sync.Shared.release_mutex(move shared)
+
+    provide { DemoPipe(shared.share()) } {
+        let sess = mtp.Session.open()?
+        let storages = sess.get_storages()?
+        let sid = storages[0].storage_id
+
+        // Create folder
+        let folder_h = sess.create_folder(sid, ptp.HANDLE_ROOT, "BloodUploads")?
+        assert folder_h != 0u32
+
+        // Upload a file whose container (12 + 500 = 512) hits exact USB packet boundary!
+        let payload: Vec<u8> = Vec.filled<u8>(500u64, 0x7Au8)
+        let off: u64 = 0u64
+        let file_h = sess.upload_object_stream(sid, folder_h, "exact_512.bin", ptp.FMT_UNDEFINED, 500u64) { mut dst =>
+            let rem = payload.len() - off
+            let take = if rem < dst.len() { rem } else { dst.len() }
+            for i in 0..take { dst[i] = payload[off + i] }
+            off += take
+            take
+        }?
+        assert file_h != 0u32
+
+        // Rename it
+        sess.rename_object(file_h, "renamed_日本.bin")?
+        let children = sess.list_children(sid, folder_h)?
+        assert children.len() == 1u64
+        assert children[0].filename == "renamed_日本.bin"
+        assert children[0].size == 500u64
+
+        // Download it back and verify byte-for-byte
+        let got: Vec<u8> = []
+        sess.download_object_stream(file_h, .Some(500u64)) { chunk =>
+            got.push_bytes(chunk)
+        }?
+        assert got.len() == 500u64
+        assert got[0] == 0x7Au8
+        assert got[499] == 0x7Au8
+
+        // Delete it
+        sess.delete_object(file_h)?
+        let after = sess.list_children(sid, folder_h)?
+        assert after.is_empty()
+
+        sess.close()
+    }
+}

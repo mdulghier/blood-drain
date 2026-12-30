@@ -1,0 +1,280 @@
+/// Color, type and the small controls every Blood Drain surface is built from.
+///
+/// The interface is neutral. Ember is reserved for one meaning: something is moving, or is about
+/// to move, from the phone to the Mac.
+namespace blood_drain
+
+pub struct Palette {
+    pub dark: bool
+    pub kit_theme: ui.tokens.Theme
+    /// Window backdrop, content panel, floating surfaces, and empty photo wells.
+    pub base: ui.Color
+    pub panel: ui.Color
+    pub raised: ui.Color
+    pub well: ui.Color
+    /// Mixed into a surface to get its hover, selected, and hairline tones.
+    pub contrast: ui.Color
+    pub text: ui.Color
+    pub text2: ui.Color
+    pub text3: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_text: ui.Color
+    pub on_accent: ui.Color
+    pub ok: ui.Color
+    pub warn: ui.Color
+    pub danger: ui.Color
+    pub scrim: ui.Color
+    /// Liquid, from the lit surface to the bottom of the glass.
+    pub liquid_top: ui.Color
+    pub liquid_low: ui.Color
+    pub photo: ui.Color
+    pub video: ui.Color
+    pub shot: ui.Color
+    pub file: ui.Color
+}
+
+priv fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            dark: true
+            kit_theme: ui.tokens.Theme.Dark
+            base: hex(0x0A0A0Cu32)
+            panel: hex(0x121214u32)
+            raised: hex(0x1B1B1Eu32)
+            well: hex(0x1D1D21u32)
+            contrast: hex(0xFFFFFFu32)
+            text: hex(0xF3F3F5u32)
+            text2: hex(0xABABB4u32)
+            text3: hex(0x84848Eu32)
+            accent: hex(0xD93A18u32)
+            accent_hover: hex(0xE74622u32)
+            accent_text: hex(0xFF7D58u32)
+            on_accent: hex(0xFFFFFFu32)
+            ok: hex(0x62D394u32)
+            warn: hex(0xF3B653u32)
+            danger: hex(0xFF8078u32)
+            scrim: ui.Color.from_rgb(0x000000u32, 0.56)
+            liquid_top: hex(0xFF6E3Au32)
+            liquid_low: hex(0xA31D0Eu32)
+            photo: hex(0x6FAEFFu32)
+            video: hex(0xB295FFu32)
+            shot: hex(0xF3B653u32)
+            file: hex(0x62D394u32)
+        }
+    } else {
+        Palette {
+            dark: false
+            kit_theme: ui.tokens.Theme.Light
+            base: hex(0xEDEDF0u32)
+            panel: hex(0xFFFFFFu32)
+            raised: hex(0xFFFFFFu32)
+            well: hex(0xF0F0F3u32)
+            contrast: hex(0x101014u32)
+            text: hex(0x18181Bu32)
+            text2: hex(0x575760u32)
+            text3: hex(0x686872u32)
+            accent: hex(0xD63A17u32)
+            accent_hover: hex(0xC43110u32)
+            accent_text: hex(0xC53210u32)
+            on_accent: hex(0xFFFFFFu32)
+            ok: hex(0x197A4Bu32)
+            warn: hex(0x8F5706u32)
+            danger: hex(0xC02F1Fu32)
+            scrim: ui.Color.from_rgb(0x101014u32, 0.26)
+            liquid_top: hex(0xFF7A47u32)
+            liquid_low: hex(0xC93512u32)
+            photo: hex(0x2F7DD8u32)
+            video: hex(0x7F58D2u32)
+            shot: hex(0xC27A0Eu32)
+            file: hex(0x23935Cu32)
+        }
+    }
+}
+
+/// `surface` with `amount` of contrast mixed in, blended the way the eye reads it. Fills and
+/// hairlines are opaque so they look the same over the panel and over a photo.
+pub fn Palette.tint(p: Palette, surface: ui.Color, amount: f32) -> ui.Color {
+    ui.Color.over_srgb(surface, p.contrast, amount)
+}
+
+/// A sidebar fill. Over window glass the surface underneath is unknown, so the fill is a film of
+/// contrast instead of a mixed color. Alpha blends linearly, hence the smaller numbers on dark.
+pub fn Palette.side(p: Palette, glass: bool, amount: f32) -> ui.Color {
+    if !glass { p.tint(p.base, amount) }
+    else { p.contrast.with_alpha(amount * (if p.dark { 0.20 } else { 2.4 })) }
+}
+
+pub fn Palette.line(p: Palette, surface: ui.Color) -> ui.Color {
+    p.tint(surface, if p.dark { 0.075 } else { 0.09 })
+}
+
+/// SF Symbol and tint for a file on the phone.
+pub fn symbol_for_object(obj: mtp.ObjectInfo, p: Palette) -> (str, ui.Color) {
+    if obj.is_folder() { return ("folder.fill", p.photo) }
+    if obj.is_image() { return ("photo", p.text3) }
+    if obj.is_video() { return ("film", p.text3) }
+    if obj.is_audio() { return ("waveform", p.file) }
+    if obj.format == ptp.FMT_PDF { return ("doc.richtext", p.danger) }
+    ("doc.text", p.text2)
+}
+
+// Type and marks
+
+priv fn ink(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+/// Figures that hold still while they count. macOS has them in the regular weight.
+priv fn figures(size: f32, face: u8) -> ui.Font {
+    ui.Font.sized(size, if face == ui.FACE_REGULAR { ui.FACE_TABULAR_MONO } else { face })
+}
+
+priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: ui.Color) {
+    v.system_symbol(key, name, size + 3.0, size, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+    v.decorative()
+}
+
+priv fn dot(mut v: ui.View<Msg>, key: str, color: ui.Color, size: f32) {
+    let st = v.style(ui.Style { bg: .Some(color), corners: .Circle })
+    v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: st })
+    v.decorative()
+}
+
+priv fn hairline(mut v: ui.View<Msg>, key: str, p: Palette, surface: ui.Color) {
+    let line = v.style(ui.Style { bg: .Some(p.line(surface)) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+    v.decorative()
+}
+
+/// One key per cap, as printed on the keyboard: `keycaps(.., ["⌘", "K"], ..)`.
+priv fn keycaps(mut v: ui.View<Msg>, key: str, caps: [str], fg: ui.Color, surface: ui.Color, strength: f32) {
+    let fill = ui.Color.over_srgb(surface, fg, strength)
+    let cap = v.style(ui.Style { bg: .Some(fill), radius: 4.5, pad: ui.Insets.xy(4.0, 0.0) })
+    let glyph = ink(mut v, 11.0, ui.FACE_MEDIUM, fg)
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+        for i in 0..caps.len() {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, min_w: 18.0, align: .Center, justify: .Center, style: cap }) { mut v =>
+                v.text("k", caps[i], glyph)
+            }
+        }
+    }
+    v.decorative()
+}
+
+// Controls
+
+/// `Flow` moves files off the phone and is the only ember button. `Strong` is the default action
+/// everywhere else.
+@derive(Copy, Eq)
+pub enum Tone { Flow, Strong, Quiet, Ghost, Danger }
+
+priv const CONTROL_H: f32 = 30.0
+
+/// The one button. `icon` and `caps` may be empty.
+priv fn push_button(
+    mut v: ui.View<Msg>, key: str, label: str, icon: str, caps: [str],
+    tone: Tone, p: Palette, surface: ui.Color, move msg: Msg,
+) {
+    let solid = tone == .Flow || tone == .Strong
+    let rest = match tone {
+        .Flow => p.accent
+        .Strong => p.text
+        .Quiet | .Danger => p.tint(surface, 0.08)
+        .Ghost => ui.Color.clear()
+    }
+    let hover = match tone {
+        .Flow => p.accent_hover
+        .Strong => ui.Color.over_srgb(p.text, p.raised, 0.10)
+        .Ghost => p.tint(surface, 0.07)
+        .Quiet | .Danger => p.tint(surface, 0.125)
+    }
+    let fg = match tone {
+        .Flow => p.on_accent
+        .Strong => p.panel
+        .Danger => p.danger
+        .Quiet => p.text
+        .Ghost => p.text2
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(rest)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(if solid { rest } else { p.tint(surface, 0.17) })
+        pressed_opacity: .Some(0.88)
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets { left: if icon.is_empty() { 12.0 } else { 9.0 }, right: if caps.is_empty() { 12.0 } else { 7.0 } }
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        if !icon.is_empty() { symbol(mut v, "icon", icon, 12.5, fg) }
+        let text = ink(mut v, 13.0, if tone == .Ghost { ui.FACE_REGULAR } else { ui.FACE_MEDIUM }, fg)
+        v.text("label", label, text)
+        if !caps.is_empty() { keycaps(mut v, "caps", caps, if solid { fg } else { p.text2 }, if solid { rest } else { surface }, if solid { 0.18 } else { 0.10 }) }
+    }
+}
+
+priv fn icon_button(
+    mut v: ui.View<Msg>, key: str, label: str, icon: str, active: bool,
+    p: Palette, surface: ui.Color, move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.tint(surface, 0.10) } else { ui.Color.clear() })
+        hover_bg: .Some(p.tint(surface, if active { 0.13 } else { 0.07 }))
+        pressed_bg: .Some(p.tint(surface, 0.17))
+        radius: 7.0
+        corners: .Squircle
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        symbol(mut v, "icon", icon, 13.5, if active { p.text } else { p.text2 })
+    }
+}
+
+/// A compact macOS switch that springs between its two rests.
+priv fn toggle(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Palette, surface: ui.Color, move msg: Msg) {
+    let k = v.spring(key, if on { 1.0 } else { 0.0 }, motion.SNAP)
+    let track = v.style(ui.Style {
+        bg: .Some(ui.Color.mix_srgb(p.tint(surface, 0.18), p.accent, ui.clamp01(k)))
+        corners: .Capsule
+    })
+    let knob = v.style(ui.Style { bg: .Some(hex(0xFFFFFFu32)), corners: .Circle, shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.25 })
+    v.row(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 }, align: .Center, style: track, pad: ui.Insets { left: 2.0 + 14.0 * k } }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe_switch(on)
+        v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+    }
+}
+
+/// Keeps the distinguishing suffix and the extension visible when a name does not fit, stepping
+/// in from both ends by whole graphemes.
+priv fn filename_line(mut v: ui.View<Msg>, key: str, name: str, width: f32, font: ui.Font, color: ui.Color) {
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    let line: ui.Sizing = .Fixed { pt: font.size_pt + 4.0 }
+    if v.measure_text(name, font) <= width {
+        v.text_box(key, name, .Fixed { pt: std.num.max<f32>(width, 1.0) }, line, st)
+        return
+    }
+    let bytes: [u8] = name
+    let left = 0u64
+    let right = name.len()
+    let room = width - v.measure_text("…", font) - 2.0
+    let used = 0.0
+    while left < right {
+        let keep_prefix = used < room * 0.45
+        let a = if keep_prefix { left } else { std.text.prev_grapheme(name, right) }
+        let b = if keep_prefix { std.text.next_grapheme(name, left) } else { right }
+        used += v.measure_bytes(bytes[a..b], font)
+        if used > room { break }
+        if keep_prefix { left = b } else { right = a }
+    }
+    let head: view str = name[0u64..left]
+    let tail: view str = name[right..name.len()]
+    v.text_box(key, "${head.to_owned()}…${tail.to_owned()}", .Fixed { pt: std.num.max<f32>(width, 1.0) }, line, st)
+    v.describe_label(name)
+}

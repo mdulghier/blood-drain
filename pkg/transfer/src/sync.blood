@@ -1,0 +1,498 @@
+/// Incremental Android -> Mac folder backup / sync engine.
+///
+/// Mirrors the Android device's user directory hierarchy (`DCIM/Camera/...`, `Pictures/...`,
+/// `Documents/...`, `Download/...`, etc.) into a local Mac backup directory, skipping unchanged
+/// files verified by local file stat + persistent sync manifest, and writing new/updated files
+/// atomically through exclusive `.part` temporary files + streaming checksums.
+/// Non-destructive by design: never deletes existing Mac backup files or phone originals.
+namespace transfer
+
+/// Scope of Android folders included in an incremental backup.
+@derive(Copy, Eq, Show)
+pub enum SyncScope {
+    /// Mirrors all non-system user folders (DCIM, Pictures, Documents, Download, Movies, Music, Recordings, Trips, etc.).
+    AllUserFolders
+    /// Mirrors media folders only (DCIM, Pictures, Movies, Trips, Recordings).
+    MediaOnly
+}
+
+pub fn SyncScope.key(s: SyncScope) -> str {
+    match s {
+        .AllUserFolders => "all"
+        .MediaOnly => "media"
+    }
+}
+
+pub fn SyncScope.from_key(k: str) -> SyncScope {
+    if k == "media" { .MediaOnly } else { .AllUserFolders }
+}
+
+pub fn SyncScope.label(s: SyncScope) -> str {
+    match s {
+        .AllUserFolders => "All Folders"
+        .MediaOnly => "Photos & Videos"
+    }
+}
+
+/// One remote file queued for incremental backup copy or update.
+@derive(Eq, Show)
+pub struct SyncCandidate {
+    pub info: mtp.ObjectInfo
+    pub rel_path: str
+    pub storage_name: str
+    pub is_update: bool
+}
+
+/// Result of a non-destructive dry-run scan comparing the connected Android phone against a Mac folder.
+@derive(Eq, Show)
+pub struct SyncPlan {
+    pub backup_dir: str = ""
+    pub scope: SyncScope = .AllUserFolders
+    pub new_files: u64 = 0u64
+    pub updated_files: u64 = 0u64
+    pub unchanged_count: u64 = 0u64
+    pub unchanged_bytes: u64 = 0u64
+    pub total_copy_bytes: u64 = 0u64
+    pub scanned_folders: u64 = 0u64
+    pub skipped_errors: u64 = 0u64
+    pub items: Vec<SyncCandidate> = []
+}
+
+pub fn SyncPlan.pending_count(p: SyncPlan) -> u64 {
+    p.new_files + p.updated_files
+}
+
+priv fn should_skip_top_folder(name: str, scope: SyncScope) -> bool {
+    if name.is_empty() || name.starts_with(".") { return true }
+    let low = std.text.ascii_lower_str(name)
+    // Never crawl Android app sandbox/cache/system or system ringtone/alarm folders
+    if low == "android" || low == "lost.dir" || low == "alarms" || low == "notifications" || low == "ringtones" {
+        return true
+    }
+    match scope {
+        .AllUserFolders => false
+        .MediaOnly => {
+            !(low == "dcim" || low == "pictures" || low == "movies" || low == "trips" || low == "recordings")
+        }
+    }
+}
+
+priv fn obj_timestamp(obj: mtp.ObjectInfo) -> str {
+    if !obj.modified_date.is_empty() { obj.modified_date.clone() } else { obj.capture_date.clone() }
+}
+
+/// Evaluates whether a single remote file at `rel_path` needs to be copied (`new`), replaced (`update`),
+/// or skipped (`unchanged`) against `backup_dir` and the persistent sync manifest.
+priv fn classify_sync_file(
+    serial: str,
+    backup_dir: str,
+    rel_path: str,
+    obj: mtp.ObjectInfo,
+    journal: Journal,
+) -> (bool, bool) needs { std.sys.Fs } {
+    // Returns `(needs_copy, is_update)`
+    let local_path = std.path.join(backup_dir, rel_path)
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(local_path)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(st) = st_opt else {
+        return (true, false)
+    }
+    if st.kind != .File {
+        return (true, true)
+    }
+    if obj.size_unknown {
+        return (true, true)
+    }
+    if st.len != obj.size {
+        return (true, true)
+    }
+
+    // Local regular file exists with exact matching byte size!
+    // Check manifest timestamp to catch same-size in-place edits.
+    if journal.find_sync(serial, backup_dir, rel_path) is .Some(rec) {
+        let ts = obj_timestamp(obj)
+        if !ts.is_empty() && !rec.modified.is_empty() && rec.modified != ts {
+            return (true, true)
+        }
+    }
+    (false, false)
+}
+
+/// Recursively walks `(storage_id, folder_handle)` up to `max_depth` with cycle protection,
+/// appending new/updated files to `plan`.
+priv fn walk_sync_folder(
+    mut sess: mtp.Session,
+    storage_id: u32,
+    storage_name: str,
+    folder_handle: u32,
+    rel_prefix: str,
+    depth: u64,
+    serial: str,
+    backup_dir: str,
+    journal: Journal,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut visited: Set<u32>,
+    mut plan: SyncPlan,
+) needs { ptp.BulkPipe, std.sys.Fs } {
+    if depth > 8u64 || is_cancelled(cancel) { return }
+    if visited.contains(folder_handle) { return }
+    let _ = visited.insert(folder_handle)
+    plan.scanned_folders += 1u64
+
+    let children_res: Option<Vec<mtp.ObjectInfo>> = try {
+        .Some(sess.list_children(storage_id, folder_handle)?)
+    } catch {
+        _ => {
+            plan.skipped_errors += 1u64
+            .None
+        }
+    }
+    let .Some(children) = move children_res else { return }
+
+    for i in 0..children.len() {
+        if is_cancelled(cancel) { return }
+        let ch = children[i]
+        if ch.filename.is_empty() || ch.filename.starts_with(".") { continue }
+        let safe_name = sanitize_filename(ch.filename)
+        let rel = if rel_prefix.is_empty() { safe_name } else { std.path.join(rel_prefix, safe_name) }
+
+        if ch.is_folder() {
+            let low = std.text.ascii_lower_str(ch.filename)
+            if low == ".thumbnails" || low == "thumbnails" || low == "cache" { continue }
+            walk_sync_folder(
+                mut sess,
+                storage_id,
+                storage_name,
+                ch.handle,
+                rel,
+                depth + 1u64,
+                serial,
+                backup_dir,
+                journal,
+                cancel,
+                mut visited,
+                mut plan,
+            )
+        } else {
+            let (needs_copy, is_update) = classify_sync_file(serial, backup_dir, rel, ch, journal)
+            if needs_copy {
+                if is_update {
+                    plan.updated_files += 1u64
+                } else {
+                    plan.new_files += 1u64
+                }
+                plan.total_copy_bytes += ch.size
+                plan.items.push(SyncCandidate {
+                    info: ch.clone()
+                    rel_path: rel
+                    storage_name: storage_name.clone()
+                    is_update
+                })
+            } else {
+                plan.unchanged_count += 1u64
+                plan.unchanged_bytes += ch.size
+            }
+        }
+    }
+}
+
+/// Scans all mounted storages on the Android device and computes the exact incremental backup plan
+/// against `backup_dir` without modifying any files on disk or on the phone.
+pub fn scan_incremental_backup(
+    mut sess: mtp.Session,
+    storages: [mtp.StorageInfo],
+    serial: str,
+    backup_dir: str,
+    scope: SyncScope,
+    journal: Journal,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> SyncPlan needs { ptp.BulkPipe, std.sys.Fs } {
+    let plan = SyncPlan {
+        backup_dir: backup_dir.clone()
+        scope
+    }
+    let multi_storage = storages.len() > 1u64
+    let visited: Set<u32> = Set.new()
+
+    for s_idx in 0..storages.len() {
+        if is_cancelled(cancel) { break }
+        let st = storages[s_idx]
+        let sname = st.display_name()
+        let base_prefix = if multi_storage && s_idx > 0u64 {
+            sanitize_filename(sname)
+        } else {
+            ""
+        }
+
+        let top_res: Option<Vec<mtp.ObjectInfo>> = try {
+            .Some(sess.list_children(st.storage_id, ptp.HANDLE_ROOT)?)
+        } catch {
+            _ => {
+                plan.skipped_errors += 1u64
+                .None
+            }
+        }
+        let .Some(top) = move top_res else { continue }
+
+        for i in 0..top.len() {
+            if is_cancelled(cancel) { break }
+            let entry = top[i]
+            if entry.is_folder() {
+                if should_skip_top_folder(entry.filename, scope) { continue }
+                let safe_dir = sanitize_filename(entry.filename)
+                let rel_dir = if base_prefix.is_empty() { safe_dir } else { std.path.join(base_prefix, safe_dir) }
+                walk_sync_folder(
+                    mut sess,
+                    st.storage_id,
+                    sname,
+                    entry.handle,
+                    rel_dir,
+                    1u64,
+                    serial,
+                    backup_dir,
+                    journal,
+                    cancel,
+                    mut visited,
+                    mut plan,
+                )
+            } else if scope == .AllUserFolders && !entry.filename.starts_with(".") {
+                let safe_name = sanitize_filename(entry.filename)
+                let rel = if base_prefix.is_empty() { safe_name } else { std.path.join(base_prefix, safe_name) }
+                let (needs_copy, is_update) = classify_sync_file(serial, backup_dir, rel, entry, journal)
+                if needs_copy {
+                    if is_update { plan.updated_files += 1u64 } else { plan.new_files += 1u64 }
+                    plan.total_copy_bytes += entry.size
+                    plan.items.push(SyncCandidate {
+                        info: entry.clone()
+                        rel_path: rel
+                        storage_name: sname.clone()
+                        is_update
+                    })
+                } else {
+                    plan.unchanged_count += 1u64
+                    plan.unchanged_bytes += entry.size
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// Streams a single MTP file directly to `final_path` via an exclusive `.blood-drain-*.part`
+/// temporary file, verifies exact byte count + digest + sync + close, then atomically renames.
+priv fn download_to_exact_path(
+    mut sess: mtp.Session,
+    obj: mtp.ObjectInfo,
+    final_path: str,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    on_chunk_bytes: (u64, u64) -> (),
+) -> Option<(u64, str)> needs { ptp.BulkPipe, std.sys.Fs } fails { TransferError } {
+    if is_cancelled(cancel) { return .None }
+
+    let parent = try { std.path.parent(final_path)? } catch { std.NotFound => "" }
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail .Io { message: "Could not create folder ${parent}: ${e}" }
+        }
+    }
+
+    let (tmp_path, fd) = open_exclusive_temp(final_path)?
+    let hasher = Hasher.new()
+    let written: u64 = 0u64
+    let expected_opt: Option<u64> = if !obj.size_unknown && obj.size > 0u64 { .Some(obj.size) } else { .None }
+
+    let stream_res: Result<(), TransferError> = try {
+        sess.download_object_stream(obj.handle, expected_opt) { chunk =>
+            if is_cancelled(cancel) {
+                fail TransferError.Cancelled
+            }
+            try {
+                std.sys.Fs.write_all(fd, chunk)?
+            } catch {
+                e => fail TransferError.Io { message: "Disk write failed: ${e}" }
+            }
+            hasher.update(chunk)
+            written += chunk.len()
+            on_chunk_bytes(written, obj.size)
+        }?
+        .Ok(())
+    } catch {
+        TransferError.Cancelled => .Err(TransferError.Cancelled)
+        TransferError.Io { message } => .Err(TransferError.Io { message })
+        TransferError.Ptp { err } => .Err(TransferError.Ptp { err })
+        TransferError.SizeMismatch { expected, actual } => .Err(TransferError.SizeMismatch { expected, actual })
+        ptp.PtpError.Cancelled => .Err(TransferError.Cancelled)
+        e => .Err(TransferError.Ptp { err: e })
+    }
+
+    match move stream_res {
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            if err is .Cancelled { return .None }
+            fail err
+        }
+        .Ok(()) => {}
+    }
+
+    let sync_res: Result<(), TransferError> = try {
+        std.sys.Fs.sync(fd, .Ordered)?
+        .Ok(())
+    } catch {
+        e => .Err(TransferError.Io { message: "Disk sync failed: ${e}" })
+    }
+    let close_res: Result<(), TransferError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(TransferError.Io { message: "File close failed: ${e}" })
+    }
+    if move sync_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        fail e
+    }
+    if move close_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        fail e
+    }
+
+    let digest = hasher.finish()
+    if !obj.size_unknown && obj.size > 0u64 && written != obj.size {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        fail .SizeMismatch { expected: obj.size, actual: written }
+    }
+
+    try {
+        std.sys.Fs.rename(tmp_path, final_path)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            fail .Io { message: "Atomic rename failed: ${e}" }
+        }
+    }
+
+    .Some((written, digest.to_hex()))
+}
+
+/// Executes an incremental backup plan: copies only new and modified files into their exact
+/// mirrored folder paths under `plan.backup_dir`, verifies every file atomically, and updates
+/// the persistent sync manifest in `journal`.
+pub fn run_incremental_backup(
+    mut sess: mtp.Session,
+    device_serial: str,
+    plan: SyncPlan,
+    mut journal: Journal,
+    journal_path: Option<str>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    progress: std.sync.Shared<std.sync.Mutex<ProgressSnapshot>>,
+) -> TransferReceipt needs { ptp.BulkPipe, std.sys.Fs } {
+    let receipt = TransferReceipt {
+        device_serial: device_serial.clone()
+        dest_dir: plan.backup_dir.clone()
+        skipped_count: plan.unchanged_count
+    }
+
+    let total_files = plan.items.len()
+    let grand_total = plan.total_copy_bytes
+
+    progress.with_mutex { mut p =>
+        p.active = true
+        p.is_upload = false
+        p.file_index = 0u64
+        p.total_files = total_files
+        p.current_file = ""
+        p.file_bytes = 0u64
+        p.file_total = 0u64
+        p.total_bytes = 0u64
+        p.grand_total = grand_total
+    }
+
+    let done_bytes: u64 = 0u64
+
+    for i in 0..total_files {
+        let cand = plan.items[i]
+        let obj = cand.info
+        if is_cancelled(cancel) {
+            receipt.cancelled = true
+            receipt.remaining_count = total_files - i
+            break
+        }
+
+        progress.with_mutex { mut p =>
+            p.file_index = i
+            p.current_file = cand.rel_path.clone()
+            p.file_bytes = 0u64
+            p.file_total = obj.size
+            p.total_bytes = done_bytes
+        }
+
+        let final_path = std.path.join(plan.backup_dir, cand.rel_path)
+        let base_bytes = done_bytes
+        let step_res: Result<Option<(u64, str)>, TransferError> = try {
+            .Ok(download_to_exact_path(mut sess, obj, final_path, cancel) { got, tot =>
+                progress.with_mutex { mut p =>
+                    p.file_bytes = got
+                    p.file_total = tot
+                    p.total_bytes = base_bytes + got
+                }
+            }?)
+        } catch {
+            e => .Err(e)
+        }
+
+        match move step_res {
+            .Ok(.Some((bytes, digest_hex))) => {
+                receipt.copied_count += 1u64
+                receipt.total_bytes_copied += bytes
+                receipt.last_dest_path = final_path.clone()
+                done_bytes += obj.size
+                journal.record_sync(SyncEntry {
+                    device_serial: device_serial.clone()
+                    backup_root: plan.backup_dir.clone()
+                    rel_path: cand.rel_path.clone()
+                    size: bytes
+                    modified: obj_timestamp(obj)
+                    digest_hex
+                })
+                if journal_path is .Some(jp) {
+                    let _ = try { journal.save(jp)? } catch {
+                        e => {
+                            receipt.errors.push("Sync manifest save failed: ${e}")
+                        }
+                    }
+                }
+            }
+            .Ok(.None) => {
+                receipt.cancelled = true
+                receipt.remaining_count = total_files - i
+                break
+            }
+            .Err(.Cancelled) => {
+                receipt.cancelled = true
+                receipt.remaining_count = total_files - i
+                break
+            }
+            .Err(.Ptp { err: .Disconnected }) => {
+                receipt.disconnected = true
+                receipt.remaining_count = total_files - i
+                break
+            }
+            .Err(err) => {
+                receipt.failed_count += 1u64
+                receipt.errors.push("${cand.rel_path}: ${err}")
+                done_bytes += obj.size
+            }
+        }
+    }
+
+    progress.with_mutex { mut p =>
+        p.active = false
+        p.total_bytes = done_bytes
+    }
+    receipt
+}

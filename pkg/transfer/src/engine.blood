@@ -1,0 +1,567 @@
+/// Atomic streaming download/upload engine, Drain planner, verified receipts, and safe space-free.
+namespace transfer
+
+/// Failure raised while streaming a file transfer.
+@derive(Eq, Show)
+pub enum TransferError {
+    Ptp { pub err: ptp.PtpError }
+    Io { pub message: str }
+    Cancelled
+    SizeMismatch { pub expected: u64, pub actual: u64 }
+}
+
+/// Outcome for a single transferred file.
+@derive(Eq, Show)
+pub enum ItemOutcome {
+    Copied { pub handle: u32, pub filename: str, pub dest_path: str, pub bytes: u64, pub digest_hex: str }
+    SkippedDuplicate { pub filename: str }
+    SkippedExists { pub filename: str }
+    Cancelled { pub filename: str }
+    Failed { pub filename: str, pub error: str }
+}
+
+/// Snapshot of a verified handle eligible for post-Drain "Free up space on phone".
+@derive(Eq, Show)
+pub struct VerifiedOrigin {
+    pub handle: u32
+    pub filename: str
+    pub size: u64
+    pub dest_path: str
+    pub digest_hex: str
+}
+
+/// Trust-first transfer receipt summarizing every completed or interrupted batch.
+@derive(Eq, Show)
+pub struct TransferReceipt {
+    pub session_gen: u64 = 0u64
+    pub device_serial: str = ""
+    pub copied_count: u64 = 0u64
+    pub skipped_count: u64 = 0u64
+    pub failed_count: u64 = 0u64
+    pub remaining_count: u64 = 0u64
+    pub cancelled: bool = false
+    pub disconnected: bool = false
+    pub total_bytes_copied: u64 = 0u64
+    pub dest_dir: str = ""
+    pub last_dest_path: str = ""
+    pub verified: Vec<VerifiedOrigin> = []
+    pub errors: Vec<str> = []
+}
+
+/// Computes a concise human-readable headline for a `TransferReceipt`.
+pub fn TransferReceipt.headline(r: TransferReceipt) -> str {
+    if r.disconnected {
+        return "${r.copied_count} copied & verified before disconnect · Reconnect to copy remaining ${r.remaining_count}"
+    }
+    if r.cancelled {
+        return "Transfer stopped · ${r.copied_count} copied & verified · Nothing deleted"
+    }
+    if r.failed_count > 0u64 {
+        return "${r.copied_count} copied & verified · ${r.failed_count} need attention · Nothing deleted"
+    }
+    if r.copied_count == 0u64 && r.skipped_count > 0u64 {
+        return "Everything up to date · ${r.skipped_count} already imported"
+    }
+    "${r.copied_count} copied & verified (${format_bytes(r.total_bytes_copied)}) · Nothing deleted"
+}
+
+priv fn is_cancelled(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    cancel.with { a => a.load(.Relaxed) }
+}
+
+/// Opens a collision-safe exclusive sibling temporary file (`OpenHow.CreateNew`) so an existing
+/// file or symlink can never be clobbered.
+priv fn open_exclusive_temp(final_path: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { TransferError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(final_path)
+    for attempt in 0..32u64 {
+        let candidate = "${final_path}.blood-drain-${pid}-${seed + attempt}.part"
+        let opened: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(candidate, .CreateNew)?)
+        } catch {
+            e => {
+                if attempt + 1u64 >= 32u64 {
+                    fail .Io { message: "Could not create exclusive temp file ${candidate}: ${e}" }
+                }
+                .None
+            }
+        }
+        if move opened is .Some(fd) {
+            return (candidate, move fd)
+        }
+    }
+    fail .Io { message: "Exhausted temp file attempts for ${final_path}" }
+}
+
+/// Streams a single MTP object into a unique exclusively-created `.blood-drain-*.part` temp file,
+/// verifies exact byte count + streaming checksum + flush/close, then atomically renames it.
+pub fn download_one_atomic(
+    mut sess: mtp.Session,
+    obj: mtp.ObjectInfo,
+    dest_dir: str,
+    organize_by_date: bool,
+    policy: ConflictPolicy,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    on_chunk_bytes: (u64, u64) -> (),
+) -> ItemOutcome needs { ptp.BulkPipe, std.sys.Fs } fails { TransferError } {
+    if is_cancelled(cancel) {
+        return .Cancelled { filename: obj.filename.clone() }
+    }
+
+    let target_dir = if organize_by_date {
+        std.path.join(dest_dir, obj.year_month())
+    } else {
+        dest_dir.clone()
+    }
+    try {
+        std.sys.Fs.make_dir_all(target_dir)?
+    } catch {
+        e => fail .Io { message: "Could not create folder ${target_dir}: ${e}" }
+    }
+
+    let resolved = try {
+        resolve_destination(target_dir, obj.filename, policy)?
+    } catch {
+        e => fail .Io { message: "Could not resolve path: ${e}" }
+    }
+    let .Some(final_path) = resolved else {
+        return .SkippedExists { filename: obj.filename.clone() }
+    }
+
+    let (tmp_path, fd) = open_exclusive_temp(final_path)?
+
+    let hasher = Hasher.new()
+    let written: u64 = 0u64
+    let expected_opt: Option<u64> = if !obj.size_unknown && obj.size > 0u64 { .Some(obj.size) } else { .None }
+
+    let stream_res: Result<(), TransferError> = try {
+        sess.download_object_stream(obj.handle, expected_opt) { chunk =>
+            if is_cancelled(cancel) {
+                fail TransferError.Cancelled
+            }
+            try {
+                std.sys.Fs.write_all(fd, chunk)?
+            } catch {
+                e => fail TransferError.Io { message: "Disk write failed: ${e}" }
+            }
+            hasher.update(chunk)
+            written += chunk.len()
+            on_chunk_bytes(written, obj.size)
+        }?
+        .Ok(())
+    } catch {
+        TransferError.Cancelled => .Err(TransferError.Cancelled)
+        TransferError.Io { message } => .Err(TransferError.Io { message })
+        TransferError.Ptp { err } => .Err(TransferError.Ptp { err })
+        TransferError.SizeMismatch { expected, actual } => .Err(TransferError.SizeMismatch { expected, actual })
+        ptp.PtpError.Cancelled => .Err(TransferError.Cancelled)
+        e => .Err(TransferError.Ptp { err: e })
+    }
+
+    match move stream_res {
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            if err is .Cancelled {
+                return .Cancelled { filename: obj.filename.clone() }
+            }
+            fail err
+        }
+        .Ok(()) => {}
+    }
+
+    // Flush and close cleanly, checking both errors BEFORE publishing!
+    let sync_res: Result<(), TransferError> = try {
+        std.sys.Fs.sync(fd, .Ordered)?
+        .Ok(())
+    } catch {
+        e => .Err(TransferError.Io { message: "Disk sync failed: ${e}" })
+    }
+    let close_res: Result<(), TransferError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(TransferError.Io { message: "File close failed: ${e}" })
+    }
+    if move sync_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        fail e
+    }
+    if move close_res is .Err(e) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        fail e
+    }
+
+    // Strict exact byte-count verification for EVERY file size (no 2 MiB bypass!).
+    let digest = hasher.finish()
+    if !obj.size_unknown && obj.size > 0u64 && written != obj.size {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        fail .SizeMismatch { expected: obj.size, actual: written }
+    }
+
+    // Re-check final destination right before rename for Rename/Skip safety.
+    let publish_path = if policy == .Overwrite {
+        final_path.clone()
+    } else {
+        let recheck = try {
+            resolve_destination(target_dir, obj.filename, policy)?
+        } catch {
+            e => {
+                let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+                fail .Io { message: "Could not re-check destination: ${e}" }
+            }
+        }
+        match move recheck {
+            .Some(p) => p
+            .None => {
+                let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+                return .SkippedExists { filename: obj.filename.clone() }
+            }
+        }
+    }
+
+    // Atomic publish: temp -> final path.
+    try {
+        std.sys.Fs.rename(tmp_path, publish_path)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+            fail .Io { message: "Atomic rename failed: ${e}" }
+        }
+    }
+
+    .Copied {
+        handle: obj.handle
+        filename: obj.filename.clone()
+        dest_path: publish_path
+        bytes: written
+        digest_hex: digest.to_hex()
+    }
+}
+
+/// Live transfer progress shared safely between the USB worker thread and the UI thread.
+@derive(Eq, Show)
+pub struct ProgressSnapshot {
+    pub active: bool = false
+    pub is_upload: bool = false
+    pub file_index: u64 = 0u64
+    pub total_files: u64 = 0u64
+    pub current_file: str = ""
+    pub file_bytes: u64 = 0u64
+    pub file_total: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub grand_total: u64 = 0u64
+    pub speed_bps: u64 = 0u64
+    pub speed_samples: Vec<u64> = []
+}
+
+/// Runs a batch transfer (selected files or full Drain), updating the persistent `Journal`
+/// incrementally after every verified file so an abrupt USB disconnect never loses progress.
+pub fn run_download_batch(
+    mut sess: mtp.Session,
+    device_serial: str,
+    items: [mtp.ObjectInfo],
+    dest_dir: str,
+    organize_by_date: bool,
+    policy: ConflictPolicy,
+    skip_journal_duplicates: bool,
+    mut journal: Journal,
+    journal_path: Option<str>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    progress: std.sync.Shared<std.sync.Mutex<ProgressSnapshot>>,
+) -> TransferReceipt needs { ptp.BulkPipe, std.sys.Fs } {
+    let receipt = TransferReceipt {
+        device_serial: device_serial.clone()
+        dest_dir: dest_dir.clone()
+    }
+    let grand_total: u64 = 0u64
+    for i in 0..items.len() {
+        grand_total += items[i].size
+    }
+    let done_bytes: u64 = 0u64
+    progress.with_mutex { mut p =>
+        p.active = true
+        p.is_upload = false
+        p.file_index = 0u64
+        p.total_files = items.len()
+        p.total_bytes = 0u64
+        p.grand_total = grand_total
+    }
+
+    for i in 0..items.len() {
+        let obj = items[i].clone()
+        if is_cancelled(cancel) {
+            receipt.cancelled = true
+            receipt.remaining_count = items.len() - i
+            break
+        }
+        // Only skip a journaled item if the saved Mac copy still exists as a regular file of expected size!
+        if skip_journal_duplicates {
+            if journal.find_entry(device_serial, obj) is .Some(prev) {
+                let copy_alive = try {
+                    let st = std.sys.Fs.stat(prev.dest_path)?
+                    st.kind == std.sys.FileKind.File && st.len == obj.size
+                } catch {
+                    _ => false
+                }
+                if copy_alive {
+                    receipt.skipped_count += 1u64
+                    done_bytes += obj.size
+                    progress.with_mutex { mut p =>
+                        p.file_index = i + 1u64
+                        p.current_file = obj.filename.clone()
+                        p.file_bytes = obj.size
+                        p.file_total = obj.size
+                        p.total_bytes = done_bytes
+                    }
+                    continue
+                }
+            }
+        }
+
+        let base_bytes = done_bytes
+        let fname = obj.filename.clone()
+        progress.with_mutex { mut p =>
+            p.file_index = i
+            p.current_file = fname.clone()
+            p.file_bytes = 0u64
+            p.file_total = obj.size
+            p.total_bytes = base_bytes
+        }
+        let outcome: Result<ItemOutcome, TransferError> = try {
+            let r = download_one_atomic(
+                mut sess,
+                obj.clone(),
+                dest_dir,
+                organize_by_date,
+                policy,
+                cancel,
+            ) { file_got, file_tot =>
+                progress.with_mutex { mut p =>
+                    p.file_bytes = file_got
+                    p.file_total = file_tot
+                    p.total_bytes = base_bytes + file_got
+                }
+            }?
+            .Ok(move r)
+        } catch {
+            e => .Err(e)
+        }
+
+        match move outcome {
+            .Ok(.Copied { handle, filename, dest_path, bytes, digest_hex }) => {
+                done_bytes += obj.size
+                receipt.copied_count += 1u64
+                receipt.total_bytes_copied += bytes
+                receipt.last_dest_path = dest_path.clone()
+                receipt.verified.push(VerifiedOrigin {
+                    handle
+                    filename: filename.clone()
+                    size: obj.size
+                    dest_path: dest_path.clone()
+                    digest_hex: digest_hex.clone()
+                })
+                let mod_ts = if !obj.capture_date.is_empty() { obj.capture_date.clone() } else { obj.modified_date.clone() }
+                journal.record(JournalEntry {
+                    device_serial: device_serial.clone()
+                    source_key: object_source_key(obj)
+                    filename
+                    size: obj.size
+                    modified: mod_ts
+                    dest_path
+                    digest_hex
+                })
+                if journal_path is .Some(jp) {
+                    let _ = try { journal.save(jp)? } catch {
+                        e => receipt.errors.push("Warning: could not update import journal (${e})")
+                    }
+                }
+                progress.with_mutex { mut p =>
+                    p.file_index = i + 1u64
+                    p.file_bytes = bytes
+                    p.total_bytes = done_bytes
+                }
+            }
+            .Ok(.SkippedDuplicate { .. }) | .Ok(.SkippedExists { .. }) => {
+                done_bytes += obj.size
+                receipt.skipped_count += 1u64
+            }
+            .Ok(.Cancelled { .. }) => {
+                receipt.cancelled = true
+                receipt.remaining_count = items.len() - i
+                break
+            }
+            .Ok(.Failed { filename, error }) => {
+                receipt.failed_count += 1u64
+                receipt.errors.push("${filename}: ${error}")
+            }
+            .Err(.Cancelled) => {
+                receipt.cancelled = true
+                receipt.remaining_count = items.len() - i
+                break
+            }
+            .Err(.Ptp { err: ptp.PtpError.Disconnected }) => {
+                receipt.disconnected = true
+                receipt.remaining_count = items.len() - i
+                receipt.errors.push("USB cable disconnected during ${obj.filename}")
+                break
+            }
+            .Err(err) => {
+                receipt.failed_count += 1u64
+                receipt.errors.push("${obj.filename}: ${err}")
+            }
+        }
+    }
+    receipt
+}
+
+/// Streams a local Mac file onto the Android device into `(storage_id, parent)`.
+pub fn upload_one_stream(
+    mut sess: mtp.Session,
+    local_path: str,
+    storage_id: u32,
+    parent: u32,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    on_chunk_bytes: (u64, u64) -> (),
+) -> u32 needs { ptp.BulkPipe, std.sys.Fs } fails { TransferError } {
+    if is_cancelled(cancel) { fail .Cancelled }
+    let fd = try {
+        std.sys.Fs.open(local_path, .Read)?
+    } catch {
+        e => fail .Io { message: "Could not open ${local_path}: ${e}" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let total_size = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        e => fail .Io { message: "Could not stat ${local_path}: ${e}" }
+    }
+
+    let name = extract_basename(local_path)
+    let fmt = ptp.format_from_filename(name)
+    let offset: u64 = 0u64
+    let scratch = std.bytes.Bytes.with_capacity(ptp.STREAM_CHUNK_BYTES)
+
+    let handle = try {
+        sess.upload_object_stream(storage_id, parent, name, fmt, total_size) { mut dst =>
+            if is_cancelled(cancel) { fail TransferError.Cancelled }
+            scratch.clear()
+            let got = try {
+                std.sys.Fs.read_at(fd, offset, dst.len(), mut scratch)?
+            } catch {
+                e => fail TransferError.Io { message: "Local file read failed: ${e}" }
+            }
+            let src_view = scratch.view_of()
+            for i in 0..got {
+                dst[i] = src_view[i]
+            }
+            offset += got
+            on_chunk_bytes(offset, total_size)
+            got
+        }?
+    } catch {
+        TransferError.Cancelled => fail .Cancelled
+        TransferError.Io { message } => fail .Io { message }
+        TransferError.Ptp { err } => fail .Ptp { err }
+        TransferError.SizeMismatch { expected, actual } => fail .SizeMismatch { expected, actual }
+        ptp.PtpError.Cancelled => fail .Cancelled
+        e => fail .Ptp { err: e }
+    }
+    handle
+}
+
+priv fn extract_basename(path: str) -> str {
+    let slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { slash = .Some(i) }
+    }
+    if slash is .Some(ix) && ix + 1u64 < path.len() {
+        let tail: view str = path[ix + 1u64 .. path.len()]
+        tail.to_owned()
+    } else {
+        path.clone()
+    }
+}
+
+/// Re-hashes a saved regular file on disk and verifies exact size & digest match.
+priv fn verify_local_file_digest(path: str, expected_size: u64, expected_hex: str) -> bool needs { std.sys.Fs } {
+    if expected_hex.is_empty() { return false }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        _ => return false
+    }
+    if st.kind != std.sys.FileKind.File || st.len != expected_size {
+        return false
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        _ => return false
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let hasher = Hasher.new()
+    let offset: u64 = 0u64
+    let scratch = std.bytes.Bytes.with_capacity(ptp.STREAM_CHUNK_BYTES)
+    while offset < expected_size {
+        scratch.clear()
+        let rem = expected_size - offset
+        let want = if rem > ptp.STREAM_CHUNK_BYTES { ptp.STREAM_CHUNK_BYTES } else { rem }
+        let got = try {
+            std.sys.Fs.read_at(fd, offset, want, mut scratch)?
+        } catch {
+            _ => return false
+        }
+        if got == 0u64 { return false }
+        hasher.update(scratch.view_of()[0u64..got])
+        offset += got
+    }
+    hasher.finish().to_hex() == expected_hex
+}
+
+/// Safely frees space on the Android device ONLY when:
+/// 1. The saved Mac copy is still a regular file with exact size AND matching re-hashed digest, AND
+/// 2. The phone object handle is non-reserved, non-folder, and still matches `(filename, size)`.
+/// Returns `(deleted_count, skipped_mismatch_count)`.
+pub fn verify_and_free_space(
+    mut sess: mtp.Session,
+    verified: [VerifiedOrigin],
+) -> (u64, u64) needs { ptp.BulkPipe, std.sys.Fs } {
+    let deleted: u64 = 0u64
+    let skipped: u64 = 0u64
+    for i in 0..verified.len() {
+        let item = verified[i]
+        if item.handle == 0u32 || item.handle == ptp.HANDLE_ROOT {
+            skipped += 1u64
+            continue
+        }
+        // 1. Re-verify the Mac file is a regular file with exact size AND matching content digest!
+        if !verify_local_file_digest(item.dest_path, item.size, item.digest_hex) {
+            skipped += 1u64
+            continue
+        }
+        // 2. Revalidate the phone handle's filename, size, and non-folder status before DeleteObject!
+        let remote: Option<mtp.ObjectInfo> = try {
+            .Some(sess.get_object_info(item.handle)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(cur) = remote else {
+            skipped += 1u64
+            continue
+        }
+        if cur.is_folder() || cur.filename != item.filename || cur.size != item.size {
+            skipped += 1u64
+            continue
+        }
+        let ok = try {
+            sess.delete_object(item.handle)?
+            true
+        } catch {
+            _ => false
+        }
+        if ok { deleted += 1u64 } else { skipped += 1u64 }
+    }
+    (deleted, skipped)
+}

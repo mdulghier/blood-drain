@@ -1,0 +1,1239 @@
+/// Dedicated background USB / MTP worker thread (`std.sys.Thread.spawn`).
+///
+/// Owns `libusb` context, open USB handle, Demo Phone responder, active `mtp.Session`, and the
+/// persistent `transfer.Journal` exclusively so the main Metal UI thread stays locked at 120 fps.
+namespace blood_drain
+
+/// Commands sent from UI thread -> background USB/MTP worker.
+@derive(Eq, Show)
+pub enum WorkerCmd {
+    OpenUsbCandidate { pub dev_ptr: u64, pub info: usb.DiscoveredDevice, pub release_ptpcamerad: bool }
+    ConnectDemo
+    Disconnect
+    ReconnectDemo
+    BrowseFolder { pub storage_id: u32, pub parent: u32 }
+    RefreshCatalog
+    StartDownload {
+        pub items: Vec<mtp.ObjectInfo>
+        pub dest_dir: str
+        pub organize_by_date: bool
+        pub policy: transfer.ConflictPolicy
+        pub skip_journal: bool
+    }
+    ScanBackup { pub backup_dir: str, pub scope: transfer.SyncScope }
+    RunBackup { pub plan: transfer.SyncPlan }
+    UploadFiles { pub paths: Vec<str>, pub storage_id: u32, pub parent: u32 }
+    CreateFolder { pub session_gen: u64, pub storage_id: u32, pub parent: u32, pub name: str }
+    RenameObject { pub session_gen: u64, pub handle: u32, pub new_name: str }
+    DeleteObjects { pub session_gen: u64, pub handles: Vec<u32> }
+    FreeSpace { pub session_gen: u64, pub verified: Vec<transfer.VerifiedOrigin> }
+    SetDemoFaults { pub disconnect_mid: bool, pub split_headers: bool, pub no_prop_list: bool }
+    SavePrefs { pub serial: str, pub dest_dir: str, pub organize_by_date: bool, pub backup_dir: str, pub backup_scope: str }
+    Shutdown
+}
+
+/// Events sent from background worker -> UI thread.
+@derive(Eq, Show)
+pub enum WorkerEvent {
+    ConnChanged { pub state: ConnState }
+    DeviceLoaded {
+        pub session_gen: u64
+        pub conn: ConnState
+        pub storages: Vec<mtp.StorageInfo>
+        pub catalog: Vec<CatalogItem>
+        pub root_items: Vec<CatalogItem>
+        pub pref: Option<transfer.DevicePref>
+    }
+    FolderListed { pub session_gen: u64, pub storage_id: u32, pub parent: u32, pub items: Vec<CatalogItem> }
+    CatalogUpdated { pub session_gen: u64, pub storages: Vec<mtp.StorageInfo>, pub catalog: Vec<CatalogItem> }
+    BackupScanned { pub session_gen: u64, pub plan: transfer.SyncPlan }
+    TransferFinished { pub receipt: transfer.TransferReceipt }
+    UploadFinished { pub uploaded: u64, pub failed: u64, pub message: str }
+    FreeSpaceFinished { pub deleted: u64, pub skipped: u64 }
+    Notice { pub tone: ui.kit.ToastTone, pub title: str, pub detail: str }
+    UpdateChanged { pub state: UpdateState }
+}
+
+/// Decoded RGBA8 thumbnail transferred from worker -> main thread for GPU texture upload.
+pub struct DecodedThumb {
+    pub handle: u32
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+/// Main-thread handle to the background worker.
+/// Control/transfer commands use dedicated reliable `cmd_tx`; thumbnails use separate best-effort `thumb_cmd_tx`.
+pub linear struct WorkerHandle {
+    pub cmd_tx: std.sync.Sink<WorkerCmd>
+    pub thumb_cmd_tx: std.sync.Sink<u32>
+    pub evt_rx: std.sync.Channel<WorkerEvent>
+    pub thumb_rx: std.sync.Channel<DecodedThumb>
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    pub shutdown: std.sync.Shared<std.sync.Atomic<bool>>
+    pub progress: std.sync.Shared<std.sync.Mutex<transfer.ProgressSnapshot>>
+    pub thread: std.sys.Thread<()>
+}
+
+priv fn is_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    flag.with { a => a.load(.Relaxed) }
+}
+
+/// Signals the background worker to abort in-flight work and start unwinding immediately
+/// (non-blocking, safe to call right when Quit is triggered before closing the window).
+pub fn WorkerHandle.request_shutdown(w: WorkerHandle) {
+    w.shutdown.with { a => a.store(true, .Relaxed) }
+    w.cancel.with { a => a.store(true, .Relaxed) }
+    std.sync.Channel.close(w.evt_rx)
+    std.sync.Channel.close(w.thumb_rx)
+    let _ = w.cmd_tx.try_send(.Shutdown)
+}
+
+/// Cleanly shuts down and joins the worker thread, releasing all linear channels and handles.
+/// Closes outbound channels and sinks BEFORE joining so the worker wakes up in <1 ms.
+pub fn WorkerHandle.stop(move w: WorkerHandle) {
+    let WorkerHandle { cmd_tx, thumb_cmd_tx, evt_rx, thumb_rx, cancel, shutdown, progress, thread } = move w
+    shutdown.with { a => a.store(true, .Relaxed) }
+    cancel.with { a => a.store(true, .Relaxed) }
+    std.sync.Channel.close(evt_rx)
+    std.sync.Channel.close(thumb_rx)
+    let _ = cmd_tx.try_send(.Shutdown)
+    std.sync.Sink.release(move cmd_tx)
+    std.sync.Sink.release(move thumb_cmd_tx)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move evt_rx)
+    std.sync.Channel.release(move thumb_rx)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move shutdown)
+    std.sync.Shared.release_mutex(move progress)
+}
+
+linear struct WorkerArgs {
+    cmd_rx: std.sync.Channel<WorkerCmd>
+    thumb_cmd_rx: std.sync.Channel<u32>
+    evt_tx: std.sync.Sink<WorkerEvent>
+    thumb_tx: std.sync.Sink<DecodedThumb>
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>
+    progress: std.sync.Shared<std.sync.Mutex<transfer.ProgressSnapshot>>
+    journal_path: str
+    auto_demo: bool
+}
+
+/// Spawns the background USB/MTP worker thread with separate control and thumbnail channels.
+pub fn spawn_worker(journal_path: str, auto_demo: bool) -> Option<WorkerHandle> needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock, usb.LibUsb } {
+    let cmd_ch = std.sync.Channel.new<WorkerCmd>(128u64)
+    let cmd_tx = cmd_ch.sink()
+    let thumb_cmd_ch = std.sync.Channel.new<u32>(64u64)
+    let thumb_cmd_tx = thumb_cmd_ch.sink()
+    let evt_rx = std.sync.Channel.new<WorkerEvent>(256u64)
+    let evt_tx = evt_rx.sink()
+    let thumb_rx = std.sync.Channel.new<DecodedThumb>(32u64)
+    let thumb_tx = thumb_rx.sink()
+    let cancel = std.sync.Shared.new_atomic(false)
+    let shutdown = std.sync.Shared.new_atomic(false)
+    let progress = std.sync.Shared.new_mutex(transfer.ProgressSnapshot {})
+
+    let args = WorkerArgs {
+        cmd_rx: move cmd_ch
+        thumb_cmd_rx: move thumb_cmd_ch
+        evt_tx: move evt_tx
+        thumb_tx: move thumb_tx
+        cancel: cancel.share()
+        shutdown: shutdown.share()
+        progress: progress.share()
+        journal_path: journal_path.clone()
+        auto_demo
+    }
+
+    let res = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("blood-drain-usb") }) { move a =>
+        worker_main(move a)
+    }
+    match move res {
+        .Ok(thread) => .Some(WorkerHandle {
+            cmd_tx: move cmd_tx
+            thumb_cmd_tx: move thumb_cmd_tx
+            evt_rx: move evt_rx
+            thumb_rx: move thumb_rx
+            cancel: move cancel
+            shutdown: move shutdown
+            progress: move progress
+            thread: move thread
+        })
+        .Err(err) => {
+            let WorkerArgs { cmd_rx, thumb_cmd_rx, evt_tx: a_evt, thumb_tx: a_th, cancel: ac, shutdown: asd, progress: ap, .. } = move err.arg
+            std.sync.Channel.release(move cmd_rx)
+            std.sync.Channel.release(move thumb_cmd_rx)
+            std.sync.Sink.release(move a_evt)
+            std.sync.Sink.release(move a_th)
+            std.sync.Shared.release_atomic(move ac)
+            std.sync.Shared.release_atomic(move asd)
+            std.sync.Shared.release_mutex(move ap)
+            std.sync.Sink.release(move cmd_tx)
+            std.sync.Sink.release(move thumb_cmd_tx)
+            std.sync.Channel.release(move evt_rx)
+            std.sync.Channel.release(move thumb_rx)
+            std.sync.Shared.release_atomic(move cancel)
+            std.sync.Shared.release_atomic(move shutdown)
+            std.sync.Shared.release_mutex(move progress)
+            .None
+        }
+    }
+}
+
+/// Active backend held exclusively inside the worker thread.
+enum ActiveBackend {
+    None
+    Usb { pub dev: usb.OpenUsbDevice }
+    Demo
+}
+
+/// Bounded smart-view folder scanner (never recursive across system dirs!).
+pub fn index_device_catalog(
+    mut sess: mtp.Session,
+    storages: [mtp.StorageInfo],
+    serial: str,
+    journal: transfer.Journal,
+) -> (Vec<CatalogItem>, Vec<CatalogItem>) needs { ptp.BulkPipe } {
+    let never = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move never)
+    index_device_catalog_cancellable(mut sess, storages, serial, journal, never)
+}
+
+/// Bounded smart-view folder scanner that aborts immediately when `stop` is raised (instant Quit!).
+pub fn index_device_catalog_cancellable(
+    mut sess: mtp.Session,
+    storages: [mtp.StorageInfo],
+    serial: str,
+    journal: transfer.Journal,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (Vec<CatalogItem>, Vec<CatalogItem>) needs { ptp.BulkPipe } {
+    let catalog: Vec<CatalogItem> = []
+    let root_items: Vec<CatalogItem> = []
+
+    for s_idx in 0..storages.len() {
+        if is_flag(stop) { break }
+        let st = storages[s_idx]
+        let sname = st.display_name()
+        let top = try {
+            sess.list_children(st.storage_id, ptp.HANDLE_ROOT)?
+        } catch {
+            _ => []
+        }
+
+        if s_idx == 0u64 {
+            for i in 0..top.len() {
+                root_items.push(CatalogItem {
+                    info: top[i].clone()
+                    storage_name: sname.clone()
+                    folder_label: sname.clone()
+                    imported: journal.is_imported(serial, top[i])
+                })
+            }
+        }
+
+        for i in 0..top.len() {
+            if is_flag(stop) { break }
+            let entry = top[i]
+            if !entry.is_folder() {
+                catalog.push(CatalogItem {
+                    info: entry.clone()
+                    storage_name: sname.clone()
+                    folder_label: sname.clone()
+                    imported: journal.is_imported(serial, entry)
+                })
+                continue
+            }
+            let lower = std.text.ascii_lower_str(entry.filename)
+            let scan_depth2 = lower == "dcim" || lower == "pictures" || lower == "trips"
+            let scan_depth1 = lower == "download" || lower == "downloads" || lower == "movies"
+                || lower == "documents" || lower == "music" || lower == "recordings"
+
+            if scan_depth1 || scan_depth2 {
+                let children = try {
+                    sess.list_children(st.storage_id, entry.handle)?
+                } catch {
+                    _ => []
+                }
+                for c in 0..children.len() {
+                    if is_flag(stop) { break }
+                    let ch = children[c]
+                    if !ch.is_folder() {
+                        catalog.push(CatalogItem {
+                            info: ch.clone()
+                            storage_name: sname.clone()
+                            folder_label: entry.filename.clone()
+                            imported: journal.is_imported(serial, ch)
+                        })
+                    } else if scan_depth2 {
+                        let sub_handles = try {
+                            sess.get_object_handles(st.storage_id, ch.handle)?
+                        } catch {
+                            _ => []
+                        }
+                        // Cap eager initial metadata fetch per subfolder at 120 most-recent items so
+                        // phones with 10,000+ photos connect in <1s instead of stalling!
+                        let total_h = sub_handles.len()
+                        let start_ix = if total_h > 120u64 { total_h - 120u64 } else { 0u64 }
+                        for k in start_ix..total_h {
+                            if is_flag(stop) { break }
+                            let info_opt: Option<mtp.ObjectInfo> = try {
+                                .Some(sess.get_object_info(sub_handles[k])?)
+                            } catch {
+                                _ => .None
+                            }
+                            if move info_opt is .Some(item) && !item.is_folder() {
+                                let imp = journal.is_imported(serial, item)
+                                catalog.push(CatalogItem {
+                                    info: move item
+                                    storage_name: sname.clone()
+                                    folder_label: ch.filename.clone()
+                                    imported: imp
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (catalog, root_items)
+}
+
+priv fn decode_thumb_rgba(raw: [u8]) -> Option<(u64, u64, Vec<u8>)> {
+    let caps = image.Caps { max_pixels: 2000000u64, max_chunks: 1024u64 }
+    let img: Option<image.Image> = try {
+        .Some(image.decode(raw, caps)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(decoded) = move img else { return .None }
+    if decoded.w == 0u32 || decoded.h == 0u32 { return .None }
+    // Grid tiles are up to 172 pt tall, so 360 px wide stays crisp on a Retina display. `keep_thumb`
+    // bounds how many are held at once.
+    if decoded.w > 360u32 {
+        let target_w = 360u32
+        let target_h = std.num.max<u32>(1u32, (decoded.h.to_u64() * 360u64 / decoded.w.to_u64()).to_u32())
+        let resized: Option<image.Image> = try {
+            .Some(image.resize(decoded, target_w, target_h)?)
+        } catch {
+            _ => .None
+        }
+        if move resized is .Some(sm) {
+            return .Some((sm.w.to_u64(), sm.h.to_u64(), move sm.pixels))
+        }
+    }
+    .Some((decoded.w.to_u64(), decoded.h.to_u64(), move decoded.pixels))
+}
+
+priv fn worker_main(move a: WorkerArgs) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, usb.LibUsb } {
+    let WorkerArgs { cmd_rx, thumb_cmd_rx, evt_tx, thumb_tx, cancel, shutdown, progress, journal_path, auto_demo } = move a
+    defer std.sync.Channel.release(move cmd_rx)
+    defer std.sync.Channel.release(move thumb_cmd_rx)
+    defer std.sync.Sink.release(move evt_tx)
+    defer std.sync.Sink.release(move thumb_tx)
+    defer std.sync.Shared.release_atomic(move cancel)
+    defer std.sync.Shared.release_atomic(move shutdown)
+    defer std.sync.Shared.release_mutex(move progress)
+
+    let demo_shared = std.sync.Shared.new_mutex(demo.Responder.pixel_demo())
+    defer std.sync.Shared.release_mutex(move demo_shared)
+
+    let journal = transfer.Journal.load(journal_path)
+    let backend = ActiveBackend.None
+    let session = mtp.Session {}
+    let storages: Vec<mtp.StorageInfo> = []
+    let serial = ""
+    let session_gen: u64 = 0u64
+    let open_folder: Option<(u32, u32)> = .None
+
+    // Initial startup: auto-connect Demo Phone if --demo was passed.
+    if auto_demo && !is_flag(shutdown) {
+        session_gen += 1u64
+        let ok = connect_demo_session(
+            session_gen,
+            demo_shared.share(),
+            mut session,
+            mut storages,
+            mut serial,
+            journal,
+            evt_tx,
+        )
+        if ok { backend = .Demo }
+    }
+
+    // Priority loop: control commands ALWAYS preempt thumbnail fetches, and shutdown exits immediately!
+    let running = true
+    while running && !is_flag(shutdown) {
+        let cmd_res = cmd_rx.try_recv()
+        match move cmd_res {
+            .Err(.Closed) => { running = false }
+            .Err(.Empty) => {
+                // Only fetch one thumbnail when control queue is idle and not shutting down!
+                if !(backend is .None) && !is_flag(shutdown) {
+                    if thumb_cmd_rx.try_recv() is .Ok(th_handle) {
+                        fetch_one_thumb(backend, mut session, demo_shared.share(), th_handle, thumb_tx)
+                        continue
+                    }
+                }
+                if is_flag(shutdown) { break }
+                // Wait briefly for the next control command (25 ms keeps quit & thumbs snappy).
+                let wait_res = cmd_rx.recv_timeout(25000000u64)
+                match move wait_res {
+                    .Err(.Closed) => { running = false }
+                    .Err(.Timeout) => {}
+                    .Ok(.Shutdown) => { running = false }
+                    .Ok(cmd) => {
+                        running = process_worker_cmd(
+                            move cmd,
+                            mut backend,
+                            mut session,
+                            mut storages,
+                            mut serial,
+                            mut session_gen,
+                            mut open_folder,
+                            mut journal,
+                            journal_path,
+                            demo_shared.share(),
+                            cancel,
+                            shutdown,
+                            progress,
+                            evt_tx,
+                            thumb_cmd_rx,
+                        )
+                    }
+                }
+            }
+            .Ok(.Shutdown) => { running = false }
+            .Ok(cmd) => {
+                running = process_worker_cmd(
+                    move cmd,
+                    mut backend,
+                    mut session,
+                    mut storages,
+                    mut serial,
+                    mut session_gen,
+                    mut open_folder,
+                    mut journal,
+                    journal_path,
+                    demo_shared.share(),
+                    cancel,
+                    shutdown,
+                    progress,
+                    evt_tx,
+                    thumb_cmd_rx,
+                )
+            }
+        }
+    }
+
+    disconnect_current(mut backend, mut session, demo_shared.share(), true)
+}
+
+priv fn fetch_one_thumb(
+    backend: ActiveBackend,
+    mut session: mtp.Session,
+    move demo_shared: std.sync.Shared<std.sync.Mutex<demo.Responder>>,
+    handle: u32,
+    thumb_tx: std.sync.Sink<DecodedThumb>,
+) needs { usb.LibUsb } {
+    defer std.sync.Shared.release_mutex(move demo_shared)
+    let raw_opt: Option<Vec<u8>> = match backend {
+        .None => .None
+        .Demo => provide { demo.DemoPipe(demo_shared.share()) } {
+            try { session.get_thumb(handle)? } catch { _ => .None }
+        }
+        .Usb { dev } => {
+            let pipe = dev.pipe
+            provide { usb.UsbPipe(pipe) } {
+                try { session.get_thumb(handle)? } catch { _ => .None }
+            }
+        }
+    }
+    if move raw_opt is .Some(jpg) {
+        if decode_thumb_rgba(jpg.view_of()) is .Some((w, h, rgba)) {
+            let _ = thumb_tx.try_send(DecodedThumb { handle, w, h, rgba: move rgba })
+        }
+    }
+}
+
+priv fn drain_thumb_queue(ch: std.sync.Channel<u32>) {
+    let sink: Vec<u32> = []
+    let _ = ch.drain(mut sink)
+}
+
+priv fn process_worker_cmd(
+    move cmd: WorkerCmd,
+    mut backend: ActiveBackend,
+    mut session: mtp.Session,
+    mut storages: Vec<mtp.StorageInfo>,
+    mut serial: str,
+    mut session_gen: u64,
+    mut open_folder: Option<(u32, u32)>,
+    mut journal: transfer.Journal,
+    journal_path: str,
+    move demo_shared: std.sync.Shared<std.sync.Mutex<demo.Responder>>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    progress: std.sync.Shared<std.sync.Mutex<transfer.ProgressSnapshot>>,
+    evt_tx: std.sync.Sink<WorkerEvent>,
+    thumb_cmd_rx: std.sync.Channel<u32>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, usb.LibUsb } {
+    defer std.sync.Shared.release_mutex(move demo_shared)
+    if is_flag(shutdown) { return false }
+    match move cmd {
+        .Shutdown => false
+        .OpenUsbCandidate { dev_ptr, info, release_ptpcamerad } => {
+            disconnect_current(mut backend, mut session, demo_shared.share(), false)
+            drain_thumb_queue(thumb_cmd_rx)
+            open_folder = .None
+            session_gen += 1u64
+            if release_ptpcamerad {
+                // macOS automatically launches `/usr/libexec/ptpcamerad` on USB MTP plug-in,
+                // holding exclusive IOKit ownership (`IOCreatePlugInInterfaceForService: out of resources`).
+                // `ptpcamerad` ignores SIGTERM, so send SIGKILL (`-9`) to ONLY Apple's background
+                // `ptpcamerad` daemon (matching OpenMTP / Android File Transfer) so Blood Drain
+                // claims the Android phone cleanly in <100 ms instead of stalling for 15 s!
+                let pkill = std.sys.command("/usr/bin/pkill")
+                pkill.args.push("-9")
+                pkill.args.push("-x")
+                pkill.args.push("ptpcamerad")
+                let _ = try { let _ = std.sys.Process.run(pkill)? } catch { _ => () }
+                std.sys.Clock.sleep(std.time.millis(150))
+            }
+            if is_flag(shutdown) {
+                usb.unref_candidate(dev_ptr)
+                return false
+            }
+            let opened: Result<usb.OpenUsbDevice, usb.UsbOpenError> = try {
+                .Ok(usb.open_device_ref(dev_ptr, info.clone())?)
+            } catch {
+                e => .Err(e)
+            }
+            match move opened {
+                .Err(.InterfaceBusy) | .Err(.PermissionDenied) => {
+                    let _ = evt_tx.send(.ConnChanged { state: .InterfaceBusy { name: info.display_name() } })
+                }
+                .Err(.ChargingOnly { device }) => {
+                    let _ = evt_tx.send(.ConnChanged { state: .ChargingOnly { name: device.display_name(), vendor: "Android" } })
+                }
+                .Err(e) => {
+                    let _ = evt_tx.send(.ConnChanged { state: .NoDevice })
+                    let _ = evt_tx.try_send(.Notice {
+                        tone: .Warning
+                        title: "Could not open ${info.display_name()}"
+                        detail: "${e}"
+                    })
+                }
+                .Ok(dev) => {
+                    attach_usb_session(
+                        session_gen,
+                        move dev,
+                        mut backend,
+                        mut session,
+                        mut storages,
+                        mut serial,
+                        journal,
+                        shutdown,
+                        evt_tx,
+                    )
+                }
+            }
+            !is_flag(shutdown)
+        }
+        .ConnectDemo => {
+            disconnect_current(mut backend, mut session, demo_shared.share(), false)
+            drain_thumb_queue(thumb_cmd_rx)
+            open_folder = .None
+            session_gen += 1u64
+            demo_shared.with_mutex { mut r => r.reconnect() }
+            let ok = connect_demo_session(
+                session_gen,
+                demo_shared.share(),
+                mut session,
+                mut storages,
+                mut serial,
+                journal,
+                evt_tx,
+            )
+            if ok { backend = .Demo }
+            true
+        }
+        .ReconnectDemo => {
+            disconnect_current(mut backend, mut session, demo_shared.share(), false)
+            drain_thumb_queue(thumb_cmd_rx)
+            open_folder = .None
+            session_gen += 1u64
+            demo_shared.with_mutex { mut r =>
+                r.faults.disconnect_after_bytes = .None
+                r.reconnect()
+            }
+            let ok = connect_demo_session(
+                session_gen,
+                demo_shared.share(),
+                mut session,
+                mut storages,
+                mut serial,
+                journal,
+                evt_tx,
+            )
+            if ok {
+                backend = .Demo
+                let _ = evt_tx.send(.Notice {
+                    tone: .Success
+                    title: "Demo Phone reconnected"
+                    detail: "Ready to resume remaining files with zero duplicates."
+                })
+            }
+            true
+        }
+        .Disconnect => {
+            disconnect_current(mut backend, mut session, demo_shared.share(), false)
+            drain_thumb_queue(thumb_cmd_rx)
+            storages.clear()
+            serial = ""
+            open_folder = .None
+            session_gen += 1u64
+            let _ = evt_tx.send(.ConnChanged { state: .NoDevice })
+            true
+        }
+        .SavePrefs { serial: pref_serial, dest_dir, organize_by_date, backup_dir, backup_scope } => {
+            journal.set_pref(transfer.DevicePref {
+                device_serial: pref_serial
+                dest_dir
+                organize_by_date
+                backup_dir
+                backup_scope
+            })
+            let _ = try { journal.save(journal_path)? } catch {
+                e => {
+                    let _ = evt_tx.try_send(.Notice {
+                        tone: .Warning
+                        title: "Could not save preferences"
+                        detail: "${e}"
+                    })
+                }
+            }
+            true
+        }
+        .SetDemoFaults { disconnect_mid, split_headers, no_prop_list } => {
+            demo_shared.with_mutex { mut r =>
+                r.faults.disconnect_after_bytes = if disconnect_mid { .Some(95000u64) } else { .None }
+                r.faults.split_headers = split_headers
+                r.faults.disable_prop_list = no_prop_list
+            }
+            true
+        }
+        other => {
+            let needs_disconnect = false
+            let needs_resync = false
+            match backend {
+                .None => {}
+                .Demo => {
+                    provide { demo.DemoPipe(demo_shared.share()) } {
+                        let (disc, resync) = handle_session_cmd(
+                            move other,
+                            session_gen,
+                            mut session,
+                            mut storages,
+                            serial,
+                            mut open_folder,
+                            mut journal,
+                            journal_path,
+                            cancel,
+                            progress,
+                            evt_tx,
+                        )
+                        needs_disconnect = disc
+                        needs_resync = resync
+                    }
+                }
+                .Usb { dev } => {
+                    let pipe = dev.pipe
+                    provide { usb.UsbPipe(pipe) } {
+                        let (disc, resync) = handle_session_cmd(
+                            move other,
+                            session_gen,
+                            mut session,
+                            mut storages,
+                            serial,
+                            mut open_folder,
+                            mut journal,
+                            journal_path,
+                            cancel,
+                            progress,
+                            evt_tx,
+                        )
+                        needs_disconnect = disc
+                        needs_resync = resync
+                    }
+                }
+            }
+            if needs_disconnect {
+                // Immediately release the broken USB/demo handle so reconnect works cleanly!
+                disconnect_current(mut backend, mut session, demo_shared.share(), true)
+                drain_thumb_queue(thumb_cmd_rx)
+                let _ = evt_tx.send(.ConnChanged { state: .NoDevice })
+            } else if needs_resync && !is_flag(shutdown) {
+                // After mid-stream cancel, cleanly resynchronize bulk pipes & reopen MTP session!
+                resync_active_session(mut backend, mut session, demo_shared.share())
+            }
+            !is_flag(shutdown)
+        }
+    }
+}
+
+priv fn resync_active_session(
+    mut backend: ActiveBackend,
+    mut session: mtp.Session,
+    move demo_shared: std.sync.Shared<std.sync.Mutex<demo.Responder>>,
+) needs { usb.LibUsb, std.sys.Clock } {
+    defer std.sync.Shared.release_mutex(move demo_shared)
+    match backend {
+        .None => {}
+        .Demo => {
+            demo_shared.with_mutex { mut r => r.reconnect() }
+            provide { demo.DemoPipe(demo_shared.share()) } {
+                let reopened: Option<mtp.Session> = try { .Some(mtp.Session.open()?) } catch { _ => .None }
+                if move reopened is .Some(s) {
+                    session = move s
+                }
+            }
+        }
+        .Usb { dev } => {
+            let pipe = dev.pipe
+            provide { usb.UsbPipe(pipe) } {
+                session.close()
+            }
+            let _ = usb.reset_usb_device(dev)
+            std.sys.Clock.sleep(std.time.millis(250))
+            provide { usb.UsbPipe(pipe) } {
+                let reopened: Option<mtp.Session> = try { .Some(mtp.Session.open()?) } catch { _ => .None }
+                if move reopened is .Some(s) {
+                    session = move s
+                }
+            }
+        }
+    }
+}
+
+priv fn disconnect_current(
+    mut backend: ActiveBackend,
+    mut session: mtp.Session,
+    move demo_shared: std.sync.Shared<std.sync.Mutex<demo.Responder>>,
+    fast_shutdown: bool,
+) needs { usb.LibUsb } {
+    defer std.sync.Shared.release_mutex(move demo_shared)
+    match move backend {
+        .None => {}
+        .Demo => {
+            provide { demo.DemoPipe(demo_shared.share()) } {
+                session.close()
+            }
+        }
+        .Usb { dev } => {
+            let pipe = dev.pipe
+            provide { usb.UsbPipe(pipe) } {
+                if fast_shutdown {
+                    session.close_fast()
+                } else {
+                    session.close()
+                }
+            }
+            usb.close_device(mut dev)
+        }
+    }
+    backend = .None
+}
+
+priv fn connect_demo_session(
+    session_gen: u64,
+    move demo_shared: std.sync.Shared<std.sync.Mutex<demo.Responder>>,
+    mut session: mtp.Session,
+    mut storages: Vec<mtp.StorageInfo>,
+    mut serial: str,
+    journal: transfer.Journal,
+    evt_tx: std.sync.Sink<WorkerEvent>,
+) -> bool {
+    defer std.sync.Shared.release_mutex(move demo_shared)
+    let opened: Option<(mtp.Session, Vec<mtp.StorageInfo>, Vec<CatalogItem>, Vec<CatalogItem>)> = provide {
+        demo.DemoPipe(demo_shared.share())
+    } {
+        try {
+            let s = mtp.Session.open()?
+            let sts = s.get_storages()?
+            let ser = s.info.serial_number.clone()
+            let (cat, root) = index_device_catalog(mut s, sts.view_of(), ser, journal)
+            .Some((move s, move sts, move cat, move root))
+        } catch {
+            _ => .None
+        }
+    }
+    let .Some((s, sts, cat, root)) = move opened else { return false }
+    let conn = ConnState.Connected {
+        is_demo: true
+        model: s.info.model.clone()
+        manufacturer: s.info.manufacturer.clone()
+        serial: s.info.serial_number.clone()
+        android_ver: s.info.device_version.clone()
+        speed_label: "USB 3.2 · 10 Gbps (Demo)"
+    }
+    serial = s.info.serial_number.clone()
+    let pref = journal.pref_for(serial)
+    session = move s
+    storages = move sts
+    let _ = evt_tx.send(.DeviceLoaded {
+        session_gen
+        conn
+        storages: storages.clone()
+        catalog: move cat
+        root_items: move root
+        pref
+    })
+    true
+}
+
+/// Opens an MTP session on a claimed USB device safely for Google Pixel / Samsung / Android USB 3.2:
+/// 1) Try `mtp.Session.open()` directly with ZERO preemptive `clear_halt` (sending `CLEAR_FEATURE(ENDPOINT_HALT)`
+///    to an un-stalled Pixel Tensor/DWC3 USB 3.2 Bulk OUT pipe wedges it on macOS!).
+/// 2) On `Stall`, clear halt and retry.
+/// 3) On `Timeout` / `TransactionMismatch` / `Protocol` (e.g. stale `ptpcamerad` session), run
+///    `libusb_reset_device` (without `clear_halt`), wait 300 ms for Android `MtpServer` to re-arm, and retry!
+pub fn open_usb_mtp_session(dev: usb.OpenUsbDevice) -> mtp.Session needs { usb.LibUsb, std.sys.Clock } fails { ptp.PtpError } {
+    let pipe = dev.pipe
+
+    let was_stall = provide { usb.UsbPipe(pipe) } {
+        try {
+            let s = mtp.Session.open()?
+            return s
+        } catch {
+            ptp.PtpError.Stall => true
+            ptp.PtpError.Timeout => false
+            ptp.PtpError.TransactionMismatch { .. } => false
+            ptp.PtpError.Protocol { .. } => false
+            _ => ?
+        }
+    }
+
+    if was_stall {
+        usb.drain_and_clear_pipes(dev)
+        std.sys.Clock.sleep(std.time.millis(100))
+        let ok_stall: Option<mtp.Session> = provide { usb.UsbPipe(pipe) } {
+            try {
+                .Some(mtp.Session.open()?)
+            } catch {
+                ptp.PtpError.Timeout => .None
+                ptp.PtpError.Stall => .None
+                ptp.PtpError.TransactionMismatch { .. } => .None
+                ptp.PtpError.Protocol { .. } => .None
+                _ => ?
+            }
+        }
+        if move ok_stall is .Some(s) {
+            return s
+        }
+    }
+
+    // Stage 2: Clean USB port reset (NO clear_halt!) to re-arm Android MtpServer cleanly
+    let _ = usb.reset_usb_device(dev)
+    std.sys.Clock.sleep(std.time.millis(300))
+    provide { usb.UsbPipe(pipe) } {
+        mtp.Session.open()?
+    }
+}
+
+priv fn attach_usb_session(
+    session_gen: u64,
+    move dev: usb.OpenUsbDevice,
+    mut backend: ActiveBackend,
+    mut session: mtp.Session,
+    mut storages: Vec<mtp.StorageInfo>,
+    mut serial: str,
+    journal: transfer.Journal,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    evt_tx: std.sync.Sink<WorkerEvent>,
+) needs { usb.LibUsb, std.sys.Clock } {
+    let target = dev.device.clone()
+    let pipe = dev.pipe
+    let open_res: Result<mtp.Session, ptp.PtpError> = try {
+        .Ok(open_usb_mtp_session(dev)?)
+    } catch {
+        e => .Err(e)
+    }
+    if is_flag(shutdown) {
+        if move open_res is .Ok(s) {
+            provide { usb.UsbPipe(pipe) } { s.close_fast() }
+        }
+        usb.close_device(mut dev)
+        return
+    }
+    let mtp_res: Result<(mtp.Session, Vec<mtp.StorageInfo>, Vec<CatalogItem>), ptp.PtpError> = match move open_res {
+        .Err(e) => .Err(e)
+        .Ok(s) => provide { usb.UsbPipe(pipe) } {
+            try {
+                let sts = s.get_storages()?
+                let ser = if !s.info.serial_number.is_empty() { s.info.serial_number.clone() } else { target.serial.clone() }
+                let root: Vec<CatalogItem> = []
+                if !sts.is_empty() && !is_flag(shutdown) {
+                    let sname = sts[0].display_name()
+                    let top = try { s.list_children(sts[0].storage_id, ptp.HANDLE_ROOT)? } catch { _ => [] }
+                    for i in 0..top.len() {
+                        root.push(CatalogItem {
+                            info: top[i].clone()
+                            storage_name: sname.clone()
+                            folder_label: sname.clone()
+                            imported: journal.is_imported(ser, top[i])
+                        })
+                    }
+                }
+                .Ok((move s, move sts, move root))
+            } catch {
+                e => .Err(e)
+            }
+        }
+    }
+    let (s, sts, root) = match move mtp_res {
+        .Ok(v) => move v
+        .Err(err) => {
+            usb.close_device(mut dev)
+            if !is_flag(shutdown) {
+                let _ = evt_tx.send(.ConnChanged { state: .NoDevice })
+                let _ = evt_tx.send(.Notice {
+                    tone: .Error
+                    title: "Could not open MTP session on ${target.display_name()}"
+                    detail: "${err}"
+                })
+            }
+            return
+        }
+    }
+    let model = if !s.info.model.is_empty() { s.info.model.clone() } else { target.display_name() }
+    let ser = if !s.info.serial_number.is_empty() { s.info.serial_number.clone() } else { target.serial.clone() }
+    let conn = ConnState.Connected {
+        is_demo: false
+        model
+        manufacturer: s.info.manufacturer.clone()
+        serial: ser.clone()
+        android_ver: s.info.device_version.clone()
+        speed_label: target.speed.label()
+    }
+    serial = ser
+    let pref = journal.pref_for(serial)
+    session = move s
+    storages = move sts
+    backend = .Usb { dev: move dev }
+
+    if is_flag(shutdown) { return }
+
+    // Emit DeviceLoaded IMMEDIATELY (<300 ms) so the phone, sidebar, storage meters, and
+    // Incremental Backup appear right away while the full photo catalog indexes below!
+    let _ = evt_tx.send(.DeviceLoaded {
+        session_gen
+        conn
+        storages: storages.clone()
+        catalog: []
+        root_items: move root
+        pref
+    })
+
+    // Populate smart-view catalog on the worker thread (checks `shutdown` on every packet!).
+    if is_flag(shutdown) { return }
+    let (cat, _) = provide { usb.UsbPipe(pipe) } {
+        index_device_catalog_cancellable(mut session, storages.view_of(), serial, journal, shutdown)
+    }
+    if is_flag(shutdown) { return }
+    let _ = evt_tx.send(.CatalogUpdated {
+        session_gen
+        storages: storages.clone()
+        catalog: move cat
+    })
+}
+
+priv fn emit_open_folder_refresh(
+    mut session: mtp.Session,
+    storages: [mtp.StorageInfo],
+    serial: str,
+    session_gen: u64,
+    open_folder: Option<(u32, u32)>,
+    journal: transfer.Journal,
+    evt_tx: std.sync.Sink<WorkerEvent>,
+) needs { ptp.BulkPipe } {
+    if open_folder is .Some((sid, parent)) {
+        let sname = storage_name_for(storages, sid)
+        let raw = try { session.list_children(sid, parent)? } catch { _ => [] }
+        let out: Vec<CatalogItem> = Vec.with_capacity<CatalogItem>(raw.len())
+        for i in 0..raw.len() {
+            out.push(CatalogItem {
+                info: raw[i].clone()
+                storage_name: sname.clone()
+                folder_label: sname.clone()
+                imported: journal.is_imported(serial, raw[i])
+            })
+        }
+        let _ = evt_tx.send(.FolderListed { session_gen, storage_id: sid, parent, items: move out })
+    }
+}
+
+/// Executes one active-session command. Returns `(needs_disconnect, needs_resync)`.
+priv fn handle_session_cmd(
+    move cmd: WorkerCmd,
+    session_gen: u64,
+    mut session: mtp.Session,
+    mut storages: Vec<mtp.StorageInfo>,
+    serial: str,
+    mut open_folder: Option<(u32, u32)>,
+    mut journal: transfer.Journal,
+    journal_path: str,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    progress: std.sync.Shared<std.sync.Mutex<transfer.ProgressSnapshot>>,
+    evt_tx: std.sync.Sink<WorkerEvent>,
+) -> (bool, bool) needs { ptp.BulkPipe, std.sys.Fs } {
+    match move cmd {
+        .BrowseFolder { storage_id, parent } => {
+            open_folder = .Some((storage_id, parent))
+            emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, open_folder, journal, evt_tx)
+            (false, false)
+        }
+        .RefreshCatalog => {
+            let sts = try { session.get_storages()? } catch { _ => storages.clone() }
+            storages = move sts
+            let (cat, _) = index_device_catalog(mut session, storages.view_of(), serial, journal)
+            let _ = evt_tx.send(.CatalogUpdated { session_gen, storages: storages.clone(), catalog: move cat })
+            emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, open_folder, journal, evt_tx)
+            (false, false)
+        }
+        .StartDownload { items, dest_dir, organize_by_date, policy, skip_journal } => {
+            let receipt = transfer.run_download_batch(
+                mut session,
+                serial,
+                items.view_of(),
+                dest_dir,
+                organize_by_date,
+                policy,
+                skip_journal,
+                mut journal,
+                .Some(journal_path.clone()),
+                cancel,
+                progress,
+            )
+            receipt.session_gen = session_gen
+            progress.with_mutex { mut p => p.active = false }
+            let was_disconnected = receipt.disconnected
+            let was_cancelled = receipt.cancelled
+            let _ = evt_tx.send(.TransferFinished { receipt })
+            if !was_disconnected && !was_cancelled {
+                let (cat, _) = index_device_catalog(mut session, storages.view_of(), serial, journal)
+                let _ = evt_tx.send(.CatalogUpdated { session_gen, storages: storages.clone(), catalog: move cat })
+            }
+            (was_disconnected, was_cancelled)
+        }
+        .ScanBackup { backup_dir, scope } => {
+            let plan = transfer.scan_incremental_backup(
+                mut session,
+                storages.view_of(),
+                serial,
+                backup_dir,
+                scope,
+                journal,
+                cancel,
+            )
+            let _ = evt_tx.send(.BackupScanned { session_gen, plan: move plan })
+            (false, false)
+        }
+        .RunBackup { plan } => {
+            let backup_dir = plan.backup_dir.clone()
+            let scope = plan.scope
+            let receipt = transfer.run_incremental_backup(
+                mut session,
+                serial,
+                plan,
+                mut journal,
+                .Some(journal_path.clone()),
+                cancel,
+                progress,
+            )
+            receipt.session_gen = session_gen
+            progress.with_mutex { mut p => p.active = false }
+            let was_disconnected = receipt.disconnected
+            let was_cancelled = receipt.cancelled
+            let _ = evt_tx.send(.TransferFinished { receipt })
+            if !was_disconnected && !was_cancelled {
+                let refreshed = transfer.scan_incremental_backup(
+                    mut session,
+                    storages.view_of(),
+                    serial,
+                    backup_dir,
+                    scope,
+                    journal,
+                    cancel,
+                )
+                let _ = evt_tx.send(.BackupScanned { session_gen, plan: move refreshed })
+            }
+            (was_disconnected, was_cancelled)
+        }
+        .UploadFiles { paths, storage_id, parent } => {
+            let uploaded: u64 = 0u64
+            let failed: u64 = 0u64
+            let last_err = ""
+            let was_cancelled = false
+            let grand_total: u64 = 0u64
+            for i in 0..paths.len() {
+                let sz = try { std.sys.Fs.stat(paths[i])?.len } catch { _ => 0u64 }
+                grand_total += sz
+            }
+            let done_bytes: u64 = 0u64
+            progress.with_mutex { mut p =>
+                p.active = true
+                p.is_upload = true
+                p.file_index = 0u64
+                p.total_files = paths.len()
+                p.total_bytes = 0u64
+                p.grand_total = if grand_total > 0u64 { grand_total } else { 1u64 }
+            }
+            for i in 0..paths.len() {
+                if (cancel.with { a => a.load(.Relaxed) }) {
+                    was_cancelled = true
+                    break
+                }
+                let pth = paths[i].clone()
+                let file_sz = try { std.sys.Fs.stat(pth)?.len } catch { _ => 0u64 }
+                let base_bytes = done_bytes
+                progress.with_mutex { mut p =>
+                    p.file_index = i
+                    p.current_file = pth.clone()
+                    p.file_bytes = 0u64
+                    p.file_total = file_sz
+                }
+                let ok = try {
+                    let _ = transfer.upload_one_stream(mut session, pth, storage_id, parent, cancel) { got, tot =>
+                        progress.with_mutex { mut p =>
+                            p.file_bytes = got
+                            p.file_total = tot
+                            p.total_bytes = base_bytes + got
+                        }
+                    }?
+                    true
+                } catch {
+                    transfer.TransferError.Cancelled => {
+                        was_cancelled = true
+                        false
+                    }
+                    e => {
+                        last_err = "${e}"
+                        false
+                    }
+                }
+                if was_cancelled { break }
+                if ok {
+                    uploaded += 1u64
+                    done_bytes += file_sz
+                } else {
+                    failed += 1u64
+                }
+            }
+            progress.with_mutex { mut p => p.active = false }
+            let msg = if was_cancelled {
+                "Upload stopped after ${uploaded} file(s)"
+            } else if failed == 0u64 {
+                "Sent ${uploaded} file(s) to Android"
+            } else {
+                "Sent ${uploaded}, ${failed} failed (${last_err})"
+            }
+            let _ = evt_tx.send(.UploadFinished { uploaded, failed, message: msg })
+            if !was_cancelled {
+                let (cat, _) = index_device_catalog(mut session, storages.view_of(), serial, journal)
+                let _ = evt_tx.send(.CatalogUpdated { session_gen, storages: storages.clone(), catalog: move cat })
+                emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, open_folder, journal, evt_tx)
+            }
+            (false, was_cancelled)
+        }
+        .CreateFolder { session_gen: req_gen, storage_id, parent, name } => {
+            if req_gen != session_gen { return (false, false) }
+            let ok = try {
+                let _ = session.create_folder(storage_id, parent, name)?
+                true
+            } catch {
+                e => {
+                    let _ = evt_tx.send(.Notice {
+                        tone: .Error
+                        title: "Could not create folder"
+                        detail: "${e}"
+                    })
+                    false
+                }
+            }
+            if ok {
+                let _ = evt_tx.send(.Notice {
+                    tone: .Success
+                    title: "Folder created"
+                    detail: name
+                })
+                emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, .Some((storage_id, parent)), journal, evt_tx)
+            }
+            (false, false)
+        }
+        .RenameObject { session_gen: req_gen, handle, new_name } => {
+            if req_gen != session_gen { return (false, false) }
+            let ok = try {
+                session.rename_object(handle, new_name)?
+                true
+            } catch {
+                e => {
+                    let _ = evt_tx.send(.Notice {
+                        tone: .Error
+                        title: "Rename failed"
+                        detail: "${e}"
+                    })
+                    false
+                }
+            }
+            if ok {
+                let _ = evt_tx.send(.Notice {
+                    tone: .Success
+                    title: "Renamed"
+                    detail: new_name
+                })
+                let (cat, _) = index_device_catalog(mut session, storages.view_of(), serial, journal)
+                let _ = evt_tx.send(.CatalogUpdated { session_gen, storages: storages.clone(), catalog: move cat })
+                emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, open_folder, journal, evt_tx)
+            }
+            (false, false)
+        }
+        .DeleteObjects { session_gen: req_gen, handles } => {
+            if req_gen != session_gen { return (false, false) }
+            let deleted: u64 = 0u64
+            for i in 0..handles.len() {
+                let ok = try { session.delete_object(handles[i])?; true } catch { _ => false }
+                if ok { deleted += 1u64 }
+            }
+            let _ = evt_tx.send(.Notice {
+                tone: .Info
+                title: "Removed ${deleted} item(s) from phone"
+                detail: "Mac copies are untouched."
+            })
+            let (cat, _) = index_device_catalog(mut session, storages.view_of(), serial, journal)
+            let _ = evt_tx.send(.CatalogUpdated { session_gen, storages: storages.clone(), catalog: move cat })
+            emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, open_folder, journal, evt_tx)
+            (false, false)
+        }
+        .FreeSpace { session_gen: req_gen, verified } => {
+            if req_gen != session_gen { return (false, false) }
+            let (deleted, skipped) = transfer.verify_and_free_space(mut session, verified.view_of())
+            let _ = evt_tx.send(.FreeSpaceFinished { deleted, skipped })
+            let sts = try { session.get_storages()? } catch { _ => storages.clone() }
+            storages = move sts
+            let (cat, _) = index_device_catalog(mut session, storages.view_of(), serial, journal)
+            let _ = evt_tx.send(.CatalogUpdated { session_gen, storages: storages.clone(), catalog: move cat })
+            emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, open_folder, journal, evt_tx)
+            (false, false)
+        }
+        _ => (false, false)
+    }
+}
+
+priv fn storage_name_for(storages: [mtp.StorageInfo], sid: u32) -> str {
+    for i in 0..storages.len() {
+        if storages[i].storage_id == sid { return storages[i].display_name() }
+    }
+    "Storage"
+}

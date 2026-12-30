@@ -1,0 +1,20 @@
+/// Blood Drain native macOS desktop application.
+Package {
+    name: "blood_drain"
+    entry: "blood_drain.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "ptp" }
+        Dep { name: "usb", allow_ffi: true }
+        Dep { name: "mtp" }
+        Dep { name: "demo" }
+        Dep { name: "transfer" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+}

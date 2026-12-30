@@ -1,0 +1,110 @@
+/// The `⌘K` palette.
+namespace blood_drain
+
+pub const PALETTE_LIST_H: f32 = 340.0
+priv const PALETTE_W: f32 = 640.0
+priv const PALETTE_ROW: f32 = 38.0
+priv const PALETTE_GROUP: f32 = 30.0
+
+pub fn palette_field_id() -> ui.Id { palette_card_id().child("query").child("field") }
+pub fn palette_scroll_id() -> ui.Id { palette_card_id().child("results") }
+priv fn palette_card_id() -> ui.Id { ui.key("root").child("palette").child("place").child("card") }
+
+/// Top and height of row `ix` in the results, including its group heading when it leads one.
+pub fn palette_row_span(rows: [PaletteRow], ix: u64) -> (f32, f32) {
+    let y: f32 = 6.0
+    for i in 0..rows.len() {
+        let leads = i == 0u64 || rows[i].group != rows[i - 1u64].group
+        let h: f32 = PALETTE_ROW + (if leads { PALETTE_GROUP } else { 0.0 })
+        if i == ix {
+            // The list's own padding comes along at either end.
+            if i == 0u64 { return (0.0, y + h + 6.0) }
+            return (y, h + 6.0)
+        }
+        y += h
+    }
+    (0.0, 0.0)
+}
+
+priv fn draw_palette(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    if !s.palette_open { return }
+    let rows = palette_rows(s)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim.scale_alpha(0.75)), fade_enter: true, fade_exit: true, transition: .Curve(motion.SWIFT.enter) })
+    v.stack("palette", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ClosePalette)
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .ClosePalette)
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(.ClosePalette)
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: std.num.max<f32>((v.height() - 440.0) * 0.36, 24.0) } }) { mut v =>
+            let card = v.style(ui.Style { blocks_input: true, corners: .Rounded, clip_children: true, enter_dy: 8.0, transition: .Curve(motion.SNAP.enter), ..floating(p, 14.0) })
+            v.col("card", ui.Box { w: .Fixed { pt: PALETTE_W }, h: .Hug, style: card }) { mut v =>
+                v.describe_dialog()
+                v.row("query", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 11.0, pad: ui.Insets { left: 18.0, right: 14.0 } }) { mut v =>
+                    symbol(mut v, "icon", "magnifyingglass", 15.0, p.text3)
+                    let text = v.style(ui.Style {
+                        bg: .Some(p.raised), border: .Some(ui.Color.clear()), font: ui.Font.sized(16.0, ui.FACE_REGULAR)
+                        color: .Some(if s.palette_query.is_empty() { p.text3 } else { p.text }), caret_ink: .Some(p.accent_text), pad: ui.Insets.xy(0.0, 5.0)
+                    })
+                    v.field("field", "Search actions and files", s.palette_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: text }, { move next => .PaletteQuery { query: next } })
+                    v.on_key(.Up, ui.Mods {}, .PaletteMove { down: false })
+                    v.on_key(.Down, ui.Mods {}, .PaletteMove { down: true })
+                    v.on_key(.Enter, ui.Mods {}, .PaletteRun)
+                }
+                hairline(mut v, "under_query", p, p.raised)
+                if rows.is_empty() {
+                    v.col("nothing", ui.Box { w: .Fill, h: .Fixed { pt: 120.0 }, align: .Center, justify: .Center }) { mut v =>
+                        let none = ink(mut v, 13.0, ui.FACE_REGULAR, p.text2)
+                        v.text("text", "No actions or files match “${s.palette_query}”", none)
+                    }
+                } else {
+                    let (last_top, last_h) = palette_row_span(rows.view_of(), rows.len() - 1u64)
+                    let tall = std.num.min<f32>(last_top + last_h, PALETTE_LIST_H)
+                    v.scroll("results", ui.Box { w: .Fill, h: .Fixed { pt: tall } }) { mut v =>
+                        v.col("rows", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(6.0) }) { mut v =>
+                            for i in 0..rows.len() {
+                                if i == 0u64 || rows[i].group != rows[i - 1u64].group {
+                                    let head = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.text3), pad: ui.Insets { left: 12.0, top: 10.0 } })
+                                    v.text_box("group_${i}", rows[i].group, .Fill, .Fixed { pt: PALETTE_GROUP }, head)
+                                }
+                                draw_palette_row(s, rows[i], i, p, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_palette_row(s: AppState, row: PaletteRow, ix: u64, p: Palette, mut v: ui.View<Msg>) {
+    let on = ix == s.palette_ix
+    let fill = if on { p.tint(p.raised, 0.09) } else { p.raised }
+    let st = v.style(ui.Style {
+        bg: .Some(fill), hover_bg: .Some(p.tint(p.raised, if on { 0.11 } else { 0.05 }))
+        radius: 9.0, corners: .Squircle, pad: ui.Insets { left: 11.0, right: 10.0 }
+    })
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: PALETTE_ROW }, align: .Center, gap: 11.0, style: st }) { mut v =>
+        v.on_click(row.msg.clone())
+        v.describe_label(row.title)
+        let shown = false
+        if row.handle is .Some(h) && s.find_item(h) is .Some(it) {
+            let well = v.style(ui.Style { radius: 5.0, clip_children: true })
+            v.stack("thumb", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, style: well }) { mut v =>
+                shown = draw_thumb(s, it, 22.0, 22.0, false, mut v)
+                if !shown { v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => symbol(mut v, "icon", row.icon, 14.0, p.text2) } }
+            }
+        } else {
+            v.col("glyph", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => symbol(mut v, "icon", row.icon, 14.0, if on { p.text } else { p.text2 }) }
+        }
+        let title = ink(mut v, 13.5, ui.FACE_REGULAR, p.text)
+        v.text("title", row.title, title)
+        if !row.detail.is_empty() {
+            let detail = v.style(ui.Style { font: figures(12.5, ui.FACE_REGULAR), color: .Some(p.text3) })
+            v.text("detail", row.detail, detail)
+        }
+        v.space()
+        if !row.caps.is_empty() { keycaps(mut v, "caps", row.caps.view_of(), p.text2, fill, 0.10) }
+    }
+}

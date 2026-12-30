@@ -1,0 +1,191 @@
+/// Pure-Blood FFI bindings to `libusb-1.0` (zero custom C files).
+namespace usb
+
+// libusb_error codes
+pub const LIBUSB_SUCCESS: i32 = 0i32
+pub const LIBUSB_ERROR_IO: i32 = -1i32
+pub const LIBUSB_ERROR_INVALID_PARAM: i32 = -2i32
+pub const LIBUSB_ERROR_ACCESS: i32 = -3i32
+pub const LIBUSB_ERROR_NO_DEVICE: i32 = -4i32
+pub const LIBUSB_ERROR_NOT_FOUND: i32 = -5i32
+pub const LIBUSB_ERROR_BUSY: i32 = -6i32
+pub const LIBUSB_ERROR_TIMEOUT: i32 = -7i32
+pub const LIBUSB_ERROR_OVERFLOW: i32 = -8i32
+pub const LIBUSB_ERROR_PIPE: i32 = -9i32
+pub const LIBUSB_ERROR_INTERRUPTED: i32 = -10i32
+pub const LIBUSB_ERROR_NO_MEM: i32 = -11i32
+pub const LIBUSB_ERROR_NOT_SUPPORTED: i32 = -12i32
+pub const LIBUSB_ERROR_OTHER: i32 = -99i32
+
+// USB endpoint masks
+pub const EP_DIR_MASK: u8 = 0x80u8
+pub const EP_DIR_IN: u8 = 0x80u8
+pub const EP_DIR_OUT: u8 = 0x00u8
+pub const EP_TRANSFER_TYPE_MASK: u8 = 0x03u8
+pub const EP_TYPE_BULK: u8 = 0x02u8
+pub const EP_TYPE_INTERRUPT: u8 = 0x03u8
+
+// USB class codes
+pub const CLASS_IMAGE: u8 = 0x06u8
+pub const SUBCLASS_STILL_IMAGE: u8 = 0x01u8
+pub const PROTO_PTP_MTP: u8 = 0x01u8
+pub const CLASS_VENDOR_SPEC: u8 = 0xFFu8
+
+// libusb_speed enum values
+pub const SPEED_UNKNOWN: i32 = 0i32
+pub const SPEED_LOW: i32 = 1i32
+pub const SPEED_FULL: i32 = 2i32
+pub const SPEED_HIGH: i32 = 3i32
+pub const SPEED_SUPER: i32 = 4i32
+pub const SPEED_SUPER_PLUS: i32 = 5i32
+pub const SPEED_SUPER_PLUS_X2: i32 = 6i32
+
+/// Exact C ABI layout of `struct libusb_device_descriptor`.
+@repr(C)
+@derive(Copy)
+pub struct DeviceDescriptor {
+    pub bLength: u8 = 0u8
+    pub bDescriptorType: u8 = 0u8
+    pub bcdUSB: u16 = 0u16
+    pub bDeviceClass: u8 = 0u8
+    pub bDeviceSubClass: u8 = 0u8
+    pub bDeviceProtocol: u8 = 0u8
+    pub bMaxPacketSize0: u8 = 0u8
+    pub idVendor: u16 = 0u16
+    pub idProduct: u16 = 0u16
+    pub bcdDevice: u16 = 0u16
+    pub iManufacturer: u8 = 0u8
+    pub iProduct: u8 = 0u8
+    pub iSerialNumber: u8 = 0u8
+    pub bNumConfigurations: u8 = 0u8
+}
+
+/// Exact C ABI layout of `struct libusb_endpoint_descriptor`.
+@repr(C)
+@derive(Copy)
+pub struct EndpointDescriptor {
+    pub bLength: u8
+    pub bDescriptorType: u8
+    pub bEndpointAddress: u8
+    pub bmAttributes: u8
+    pub wMaxPacketSize: u16
+    pub bInterval: u8
+    pub bRefresh: u8
+    pub bSynchAddress: u8
+    pub extra: u64
+    pub extra_length: i32
+}
+
+/// Exact C ABI layout of `struct libusb_interface_descriptor`.
+@repr(C)
+@derive(Copy)
+pub struct InterfaceDescriptor {
+    pub bLength: u8
+    pub bDescriptorType: u8
+    pub bInterfaceNumber: u8
+    pub bAlternateSetting: u8
+    pub bNumEndpoints: u8
+    pub bInterfaceClass: u8
+    pub bInterfaceSubClass: u8
+    pub bInterfaceProtocol: u8
+    pub iInterface: u8
+    pub endpoint: u64
+    pub extra: u64
+    pub extra_length: i32
+}
+
+/// Exact C ABI layout of `struct libusb_interface`.
+@repr(C)
+@derive(Copy)
+pub struct Interface {
+    pub altsetting: u64
+    pub num_altsetting: i32
+}
+
+/// Exact C ABI layout of `struct libusb_config_descriptor`.
+@repr(C)
+@derive(Copy)
+pub struct ConfigDescriptor {
+    pub bLength: u8
+    pub bDescriptorType: u8
+    pub wTotalLength: u16
+    pub bNumInterfaces: u8
+    pub bConfigurationValue: u8
+    pub iConfiguration: u8
+    pub bmAttributes: u8
+    pub MaxPower: u8
+    pub interface_ptr: u64
+    pub extra: u64
+    pub extra_length: i32
+}
+
+/// Thread-safe external binding to `libusb-1.0`.
+pub shareable extern service LibUsb {
+    fn init(mut ctx: u64) -> i32 = "libusb_init";
+    fn exit(ctx: u64) = "libusb_exit";
+    fn get_device_list(ctx: u64, mut list: u64) -> i64 = "libusb_get_device_list";
+    fn free_device_list(list: u64, unref_devices: i32) = "libusb_free_device_list";
+    fn ref_device(dev: u64) -> u64 = "libusb_ref_device";
+    fn unref_device(dev: u64) = "libusb_unref_device";
+    fn get_device_descriptor(dev: u64, mut desc: DeviceDescriptor) -> i32 = "libusb_get_device_descriptor";
+    fn get_active_config_descriptor(dev: u64, mut cfg: u64) -> i32 = "libusb_get_active_config_descriptor";
+    fn get_config_descriptor(dev: u64, config_index: u8, mut cfg: u64) -> i32 = "libusb_get_config_descriptor";
+    fn free_config_descriptor(cfg: u64) = "libusb_free_config_descriptor";
+    fn get_bus_number(dev: u64) -> u8 = "libusb_get_bus_number";
+    fn get_device_address(dev: u64) -> u8 = "libusb_get_device_address";
+    fn get_device_speed(dev: u64) -> i32 = "libusb_get_device_speed";
+    fn open(dev: u64, mut handle: u64) -> i32 = "libusb_open";
+    fn close(handle: u64) = "libusb_close";
+    fn get_string_descriptor_ascii(handle: u64, desc_index: u8, @ptr mut data: [u8], length: i32) -> i32 = "libusb_get_string_descriptor_ascii";
+    fn claim_interface(handle: u64, interface_number: i32) -> i32 = "libusb_claim_interface";
+    fn release_interface(handle: u64, interface_number: i32) -> i32 = "libusb_release_interface";
+    fn set_interface_alt_setting(handle: u64, interface_number: i32, alternate_setting: i32) -> i32 = "libusb_set_interface_alt_setting";
+    fn clear_halt(handle: u64, endpoint: u8) -> i32 = "libusb_clear_halt";
+    fn reset_device(handle: u64) -> i32 = "libusb_reset_device";
+    fn control_transfer(
+        handle: u64,
+        bmRequestType: u8,
+        bRequest: u8,
+        wValue: u16,
+        wIndex: u16,
+        @ptr mut data: [u8],
+        wLength: u16,
+        timeout: u32,
+    ) -> i32 = "libusb_control_transfer";
+    fn bulk_transfer_out(
+        handle: u64,
+        endpoint: u8,
+        @ptr data: [u8],
+        length: i32,
+        mut transferred: i32,
+        timeout: u32,
+    ) -> i32 = "libusb_bulk_transfer";
+    fn bulk_transfer_in(
+        handle: u64,
+        endpoint: u8,
+        @ptr mut data: [u8],
+        length: i32,
+        mut transferred: i32,
+        timeout: u32,
+    ) -> i32 = "libusb_bulk_transfer";
+}
+
+/// Human-readable error message for a `libusb` return code.
+pub fn error_label(code: i32) -> str {
+    match code {
+        0i32 => "Success"
+        -1i32 => "USB I/O error"
+        -2i32 => "Invalid USB parameter"
+        -3i32 => "USB access denied (another app may hold the device)"
+        -4i32 => "USB device disconnected"
+        -5i32 => "USB entity not found"
+        -6i32 => "USB interface busy (close Image Capture, Photos, or Android File Transfer)"
+        -7i32 => "USB transfer timed out"
+        -8i32 => "USB transfer overflow"
+        -9i32 => "USB pipe stalled"
+        -10i32 => "USB call interrupted"
+        -11i32 => "Out of USB memory"
+        -12i32 => "USB operation not supported"
+        _ => "USB error (${code})"
+    }
+}

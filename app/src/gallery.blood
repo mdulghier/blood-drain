@@ -1,0 +1,407 @@
+/// Photos, lists and details: everything between the header and the action bar.
+namespace blood_drain
+
+priv fn draw_content(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    if s.items.is_empty() {
+        if s.loading && s.search.is_empty() { draw_skeleton(s, p, mut v) } else { draw_empty(s, p, mut v) }
+        return
+    }
+    let edge = v.style(ui.Style { overscroll: .Stretch, scroll_fade_top: 14u8 })
+    v.scroll("scroll_${s.view_gen}", ui.Box { w: .Fill, h: .Fill, style: edge }) { mut v =>
+        if s.view_mode == .Grid { draw_grid(s, p, mut v) } else { draw_list(s, p, mut v) }
+    }
+}
+
+/// A press on empty space clears the selection.
+priv fn click_away(mut v: ui.View<Msg>) {
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        if ev.kind is .Down { button: .Left, .. } { .Send(.ClickAway) } else { .Pass }
+    }
+}
+
+/// Finder's pointer rules, with a plain press message for keyboards and VoiceOver.
+priv fn file_input(mut v: ui.View<Msg>, it: CatalogItem) {
+    let handle = it.info.handle
+    v.on_click(.ClickItem { handle, pick: .Only })
+    v.describe_label(it.info.filename)
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        match ev.kind {
+            .Down { button: .Left, clicks } => {
+                if clicks >= 2u32 { .Send(.OpenItem { handle }) }
+                else if ev.mods.cmd { .Send(.ClickItem { handle, pick: .Toggle }) }
+                else if ev.mods.shift { .Send(.ClickItem { handle, pick: .Range }) }
+                else { .Send(.ClickItem { handle, pick: .Only }) }
+            }
+            .Down { button: .Right, .. } => .Send(.OpenMenu { menu: .File { handle, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y } })
+            _ => .Pass
+        }
+    }
+}
+
+// Grid
+
+priv fn draw_grid(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let flow = current_flow(s)
+    let top = s.scroll_y - OVERSCAN
+    let bottom = s.scroll_y + content_height(s.win_h) + OVERSCAN
+    v.col("grid", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: GRID_PAD, right: GRID_PAD } }) { mut v =>
+        let above = 0.0
+        let below = 0.0
+        for r in 0..flow.rows.len() {
+            let row = flow.rows[r]
+            if row.y + row.h < top { above = row.y + row.h + (if row.kind is .Tiles { .. } { GRID_GAP } else { 0.0 }) }
+            else if row.y > bottom { below = flow.height - row.y; break }
+        }
+        if above > 0.0 { v.spacer("above", .Fill, .Fixed { pt: above }) }
+        for r in 0..flow.rows.len() {
+            let row = flow.rows[r]
+            if row.y + row.h < top || row.y > bottom { continue }
+            match row.kind {
+                .Heading { stamp, count } => {
+                    v.row("group_${stamp}_${r}", ui.Box { w: .Fill, h: .Fixed { pt: HEADING_H }, align: .End, gap: 7.0, pad: ui.Insets { bottom: 11.0 } }) { mut v =>
+                        let title = ink(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
+                        let tally = v.style(ui.Style { font: figures(12.0, ui.FACE_REGULAR), color: .Some(p.text3) })
+                        v.text("title", group_title(stamp, s.today), title)
+                        v.describe_heading()
+                        v.text("count", "${count}", tally)
+                    }
+                }
+                .Tiles { from, to } => {
+                    v.row("tiles_${from}", ui.Box { w: .Fill, h: .Fixed { pt: row.h + GRID_GAP }, gap: GRID_GAP }) { mut v =>
+                        for i in from..to { draw_tile(s, s.items[i], flow.w[i], row.h, p, mut v) }
+                    }
+                }
+            }
+        }
+        v.spacer("below", .Fill, .Fixed { pt: below + 14.0 })
+    }
+    click_away(mut v)
+}
+
+priv fn draw_tile(s: AppState, it: CatalogItem, w: f32, h: f32, p: Palette, mut v: ui.View<Msg>) {
+    let handle = it.info.handle
+    let picked = s.is_selected(handle)
+    let id = v.scope_id().index(handle.to_u64())
+    let hover = v.hover_within(id)
+    let frame = v.style(ui.Style {
+        border: .Some(if picked { p.accent } else { ui.Color.clear() })
+        border_w: if picked { 2.0 } else { 0.0 }
+        radius: 9.0
+        corners: .Squircle
+    })
+    v.stack_ix(handle.to_u64(), ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: frame }) { mut v =>
+        // Picking a photo draws it in from its ring.
+        let well = v.style(ui.Style {
+            bg: .Some(p.well)
+            radius: 7.0
+            clip_children: true
+            scale: if picked { inset_scale(w, h) } else { 1.0 }
+            transition: .Curve(motion.SNAP.enter)
+        })
+        v.stack("photo", ui.Box { w: .Fill, h: .Fill, style: well }) { mut v =>
+            let media = it.info.is_image() || it.info.is_video()
+            if !draw_thumb(s, it, w, h, false, mut v) {
+                v.col("card", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                    let (icon, tint) = symbol_for_object(it.info, p)
+                    symbol(mut v, "icon", icon, if media { 20.0 } else { 27.0 }, if media { p.tint(p.well, 0.22) } else { tint })
+                    if !media {
+                        let font = ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
+                        filename_line(mut v, "name", it.info.filename, w - 28.0, font, p.text2)
+                    }
+                }
+            }
+            if media { draw_tile_marks(it, w, h, hover && !picked, mut v) }
+        }
+        if picked {
+            v.col("mark", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0) }) { mut v =>
+                let disc = v.style(ui.Style { bg: .Some(p.accent), border: .Some(p.on_accent), border_w: 1.5, corners: .Circle, fade_enter: true })
+                v.row("disc", ui.Box { w: .Fixed { pt: 21.0 }, h: .Fixed { pt: 21.0 }, align: .Center, justify: .Center, style: disc }) { mut v =>
+                    v.system_symbol("check", "checkmark", 12.0, 9.5, ui.FACE_BOLD, ui.IconTint.Color { color: p.on_accent })
+                }
+            }
+            v.decorative()
+        }
+    }
+    file_input(mut v, it)
+}
+
+/// Leaves about 5 points between the photo and its ring on the tighter axis.
+priv fn inset_scale(w: f32, h: f32) -> f32 {
+    1.0 - 10.0 / std.num.max<f32>(std.num.min<f32>(w, h), 60.0)
+}
+
+/// Marks painted on the photo itself: length, "already on the Mac", and the name while hovered.
+priv fn draw_tile_marks(it: CatalogItem, w: f32, h: f32, hover: bool, mut v: ui.View<Msg>) {
+    let video = it.info.is_video()
+    if !video && !it.imported && !hover { return }
+    let white = hex(0xFFFFFFu32)
+    let shade = v.style(ui.Style { gradient: .Some(ui.Gradient {
+        from: ui.Color.from_rgb(0x000000u32, 0.0), to: ui.Color.from_rgb(0x000000u32, 0.72), vertical: true
+    }) })
+    v.col("marks", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("push", .Fill, .Fixed { pt: h - 46.0 })
+        v.row("strip", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, align: .End, gap: 5.0, pad: ui.Insets { left: 9.0, right: 9.0, bottom: 8.0 }, style: shade }) { mut v =>
+            let small = v.style(ui.Style { font: figures(11.5, ui.FACE_MEDIUM), color: .Some(white) })
+            let length = if video { transfer.format_duration(it.info.duration_ms) } else { "" }
+            let room = w - 18.0
+            if video {
+                v.system_symbol("play", "play.fill", 11.0, 9.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: white })
+                room -= 16.0
+                if !length.is_empty() {
+                    v.text("length", length, small)
+                    room -= v.measure_text(length, figures(11.5, ui.FACE_MEDIUM)) + 6.0
+                }
+            }
+            if it.imported { room -= 20.0 }
+            if hover && room > 40.0 {
+                filename_line(mut v, "name", it.info.filename, room, ui.Font.sized(11.5, ui.FACE_REGULAR), white)
+            }
+            v.space()
+            if it.imported {
+                v.system_symbol("on_mac", "checkmark.circle.fill", 15.0, 12.5, ui.FACE_MEDIUM, ui.IconTint.Color { color: white })
+                v.describe_image("On your Mac")
+            }
+        }
+    }
+}
+
+/// Draws the thumbnail to cover or fit `w` by `h`. False when there is none yet.
+priv fn draw_thumb(s: AppState, it: CatalogItem, w: f32, h: f32, fit: bool, mut v: ui.View<Msg>) -> bool {
+    let .Some(id) = s.thumb_ids.lookup(it.info.handle) else { return false }
+    if id.is_none() { return false }
+    let tw = it.info.thumb_width.to_f32()
+    let th = it.info.thumb_height.to_f32()
+    let ratio = if tw > 0.0 && th > 0.0 { tw / th } else { tile_aspect(it.info) }
+    let height = if fit { std.num.min<f32>(h, w / ratio) } else { std.num.max<f32>(h, w / ratio) }
+    v.col("image", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.image("pixels", ui.Size { w: height * ratio, h: height }, id)
+    }
+    true
+}
+
+/// The grid's own shape, waiting for the phone to answer.
+priv fn draw_skeleton(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let width = content_width(s.win_w, s.inspector_open) - GRID_PAD * 2.0
+    let shape: [[f32; 5]; 4] = [[1.33, 0.75, 1.33, 1.33, 1.78], [1.33, 0.75, 1.33, 1.33, 1.0], [1.78, 1.33, 1.33, 0.75, 1.33], [1.33, 1.33, 1.0, 1.33, 0.75]]
+    let well = v.style(ui.Style { bg: .Some(p.tint(p.panel, 0.045)), radius: 7.0, corners: .Squircle })
+    v.col("skeleton", ui.Box { w: .Fill, h: .Fill, gap: GRID_GAP, pad: ui.Insets { left: GRID_PAD, top: HEADING_H, right: GRID_PAD } }) { mut v =>
+        for r in 0..4u64 {
+            let sum = shape[r][0] + shape[r][1] + shape[r][2] + shape[r][3] + shape[r][4]
+            let h = (width - GRID_GAP * 4.0) / sum
+            v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: GRID_GAP }) { mut v =>
+                for i in 0..5u64 { v.rect("t_${i}", ui.Box { w: .Fixed { pt: h * shape[r][i] }, h: .Fill, style: well }) }
+            }
+        }
+    }
+    v.describe_label("Reading files from the phone")
+}
+
+priv fn draw_empty(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let (icon, title, detail) = if !s.search.is_empty() {
+        ("magnifyingglass", "No match for “${s.search}”", "Search looks at file and folder names in this view.")
+    } else if s.nav == .New {
+        ("checkmark.circle", "Everything is on your Mac", "New photos, videos and downloads show up here.")
+    } else if s.nav is .Storage { .. } {
+        ("folder", "This folder is empty", "Press ⌘U to send files here.")
+    } else {
+        ("tray", "No ${std.text.ascii_lower_str(s.nav.title())} on this phone", "")
+    }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 5.0, pad: ui.Insets { bottom: 24.0 } }) { mut v =>
+        v.system_symbol("icon", icon, 40.0, 30.0, ui.FACE_LIGHT, ui.IconTint.Color { color: if s.nav == .New && s.search.is_empty() { p.ok } else { p.text3 } })
+        v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+        let head = ink(mut v, 15.0, ui.FACE_SEMIBOLD, p.text)
+        let body = ink(mut v, 13.0, ui.FACE_REGULAR, p.text2)
+        v.text("title", title, head)
+        if !detail.is_empty() { v.text("detail", detail, body) }
+    }
+}
+
+// List
+
+@derive(Copy)
+priv struct Columns { name: f32, kind: f32, date: f32 }
+
+priv const SIZE_COL: f32 = 78.0
+priv const MARK_COL: f32 = 22.0
+priv const COL_GAP: f32 = 14.0
+
+priv fn columns(s: AppState) -> Columns {
+    let room = content_width(s.win_w, s.inspector_open) - GRID_PAD * 2.0 - 28.0 - 12.0 - SIZE_COL - MARK_COL - COL_GAP * 2.0
+    let date = if room > 380.0 { 138.0 } else { 0.0 }
+    let kind = if room > 540.0 { 112.0 } else { 0.0 }
+    let gaps = (if date > 0.0 { COL_GAP } else { 0.0 }) + (if kind > 0.0 { COL_GAP } else { 0.0 })
+    Columns { name: room - date - kind - gaps, kind, date }
+}
+
+priv fn draw_list(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let cols = columns(s)
+    let (first, last) = window_items(s)
+    let side = ui.Insets { left: GRID_PAD, right: GRID_PAD }
+    v.col("list", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: LIST_HEAD }, align: .Center, gap: COL_GAP, pad: side }) { mut v =>
+            list_heading(mut v, "name", "Name", cols.name + 40.0, .NameAsc, s.sort_by, p)
+            if cols.kind > 0.0 { list_heading(mut v, "kind", "Kind", cols.kind, .KindAsc, s.sort_by, p) }
+            if cols.date > 0.0 { list_heading(mut v, "date", "Date", cols.date, .DateDesc, s.sort_by, p) }
+            list_heading(mut v, "size", "Size", SIZE_COL, .SizeDesc, s.sort_by, p)
+        }
+        if first > 0u64 { v.spacer("above", .Fill, .Fixed { pt: LIST_ROW * first.to_f32() }) }
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 10.0, right: 10.0 } }) { mut v =>
+            for i in first..last { draw_list_row(s, s.items[i], cols, p, mut v) }
+        }
+        v.spacer("below", .Fill, .Fixed { pt: LIST_ROW * (s.items.len() - last).to_f32() + 10.0 })
+    }
+    click_away(mut v)
+}
+
+priv fn list_heading(mut v: ui.View<Msg>, key: str, label: str, w: f32, sort: SortBy, current: SortBy, p: Palette) {
+    let on = sort == current
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, justify: if sort == .SizeDesc { .End } else { .Start }, gap: 4.0 }) { mut v =>
+        v.on_click(.SetSort { sort })
+        v.describe_label("Sort by ${label}")
+        let text = ink(mut v, 11.0, ui.FACE_MEDIUM, if on { p.text2 } else { p.text3 })
+        v.text("label", label, text)
+        if on { symbol(mut v, "order", if sort == .DateDesc || sort == .SizeDesc { "chevron.down" } else { "chevron.up" }, 8.0, p.text2) }
+    }
+}
+
+priv fn draw_list_row(s: AppState, it: CatalogItem, cols: Columns, p: Palette, mut v: ui.View<Msg>) {
+    let handle = it.info.handle
+    let picked = s.is_selected(handle)
+    let folder = it.info.is_folder()
+    let row = v.style(ui.Style {
+        bg: .Some(if picked { ui.Color.over_srgb(p.panel, p.accent, if p.dark { 0.26 } else { 0.13 }) } else { p.panel })
+        hover_bg: .Some(if picked { ui.Color.over_srgb(p.panel, p.accent, if p.dark { 0.31 } else { 0.17 }) } else { p.tint(p.panel, 0.04) })
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets { left: 10.0, right: 10.0 }
+    })
+    v.row_ix(handle.to_u64(), ui.Box { w: .Fill, h: .Fixed { pt: LIST_ROW }, align: .Center, gap: COL_GAP, style: row }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed { pt: cols.name + 40.0 }, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            let well = v.style(ui.Style { bg: .Some(if folder { ui.Color.clear() } else { p.tint(p.panel, 0.06) }), radius: 6.0, clip_children: true })
+            v.stack("thumb", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, style: well }) { mut v =>
+                if !draw_thumb(s, it, 28.0, 28.0, false, mut v) {
+                    let (icon, tint) = symbol_for_object(it.info, p)
+                    v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => symbol(mut v, "icon", icon, if folder { 18.0 } else { 13.0 }, tint) }
+                }
+            }
+            filename_line(mut v, "label", it.info.filename, cols.name, ui.Font.sized(13.0, ui.FACE_REGULAR), p.text)
+        }
+        let quiet = ink(mut v, 12.0, ui.FACE_REGULAR, p.text2)
+        if cols.kind > 0.0 { v.text_box("kind", if folder { "Folder" } else { ptp.format_label(it.info.format) }, .Fixed { pt: cols.kind }, .Fixed { pt: 16.0 }, quiet) }
+        if cols.date > 0.0 { v.text_box("date", friendly_date(item_stamp(it), s.today), .Fixed { pt: cols.date }, .Fixed { pt: 16.0 }, quiet) }
+        let amount = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right) }, color: .Some(p.text2) })
+        v.text_box("size", if folder { "" } else if it.info.size_unknown { "—" } else { transfer.format_bytes(it.info.size) }, .Fixed { pt: SIZE_COL }, .Fixed { pt: 16.0 }, amount)
+        v.row("mark", ui.Box { w: .Fixed { pt: MARK_COL }, h: .Hug, align: .Center, justify: .End }) { mut v =>
+            if folder { symbol(mut v, "into", "chevron.right", 10.0, p.text3) }
+            else if it.imported {
+                v.system_symbol("on_mac", "checkmark", 13.0, 10.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: p.ok })
+                v.describe_image("On your Mac")
+            }
+        }
+    }
+    file_input(mut v, it)
+}
+
+// Details
+
+priv fn draw_inspector(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.row("details", ui.Box { w: .Fixed { pt: INSPECTOR_W }, h: .Fill }) { mut v =>
+        let line = v.style(ui.Style { bg: .Some(p.line(p.panel)) })
+        v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+        v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("inner", ui.Box { w: .Fill, h: .Hug, gap: 16.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                let picked = selected_items(s)
+                if picked.is_empty() {
+                    let hint = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(p.text3), pad: ui.Insets { top: 96.0 } })
+                    v.text_box("none", "Select a file to see its details.", .Fill, .Hug, hint)
+                } else if picked.len() == 1u64 {
+                    file_details(s, picked[0], p, mut v)
+                } else {
+                    selection_details(s, picked.view_of(), p, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn file_details(s: AppState, it: CatalogItem, p: Palette, mut v: ui.View<Msg>) {
+    let w = INSPECTOR_W - 37.0
+    let media = it.info.is_image() || it.info.is_video()
+    let h = if media { std.num.min<f32>(w / tile_aspect(it.info), 260.0) } else { 128.0 }
+    let well = v.style(ui.Style { bg: .Some(p.well), radius: 9.0, clip_children: true })
+    v.stack("preview", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: well }) { mut v =>
+        if !draw_thumb(s, it, w, h, true, mut v) {
+            let (icon, tint) = symbol_for_object(it.info, p)
+            v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => symbol(mut v, "icon", icon, 38.0, tint) }
+        }
+    }
+    v.col("identity", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        let name = ink(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
+        v.text_box("name", it.info.filename, .Fill, .Hug, name)
+        if !it.info.is_folder() {
+            v.row("where", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                dot(mut v, "state", if it.imported { p.ok } else { p.accent_text }, 6.0)
+                let state = ink(mut v, 12.0, ui.FACE_REGULAR, p.text2)
+                v.text("text", if it.imported { "On your Mac" } else { "Only on the phone" }, state)
+            }
+        }
+    }
+    v.col("facts", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { mut v =>
+        fact(mut v, "kind", "Kind", if it.info.is_folder() { "Folder" } else { ptp.format_label(it.info.format) }, p)
+        if !it.info.is_folder() { fact(mut v, "size", "Size", if it.info.size_unknown { "Unknown" } else { transfer.format_bytes(it.info.size) }, p) }
+        if it.info.image_width > 0u32 && it.info.image_height > 0u32 { fact(mut v, "dims", "Dimensions", "${it.info.image_width} × ${it.info.image_height}", p) }
+        if it.info.duration_ms > 0u32 { fact(mut v, "length", "Length", transfer.format_duration(it.info.duration_ms), p) }
+        let taken = !it.info.capture_date.is_empty() && media
+        fact(mut v, "date", if taken { "Taken" } else { "Modified" }, friendly_date(item_stamp(it), s.today), p)
+        fact(mut v, "folder", "Folder", it.folder_label, p)
+        if s.storages.len() > 1u64 { fact(mut v, "storage", "Storage", if it.storage_name == "Internal shared storage" { "Internal" } else { it.storage_name.clone() }, p) }
+    }
+}
+
+priv fn selection_details(s: AppState, picked: [CatalogItem], p: Palette, mut v: ui.View<Msg>) {
+    let photos = 0u64
+    let videos = 0u64
+    let others = 0u64
+    let copied = 0u64
+    for i in 0..picked.len() {
+        if picked[i].info.is_image() { photos += 1u64 } else if picked[i].info.is_video() { videos += 1u64 } else { others += 1u64 }
+        if picked[i].imported { copied += 1u64 }
+    }
+    let (_, bytes) = selection_stats(s)
+    // The first few picks, four to a row.
+    let edge = (INSPECTOR_W - 37.0 - 6.0 * 3.0) / 4.0
+    let shown = std.num.min<u64>(picked.len(), 12u64)
+    let well = v.style(ui.Style { bg: .Some(p.well), radius: 6.0, clip_children: true })
+    v.col("sheet", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        for r in 0..((shown + 3u64) / 4u64) {
+            v.row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for i in (r * 4u64)..std.num.min<u64>(r * 4u64 + 4u64, shown) {
+                    v.stack_ix(i, ui.Box { w: .Fixed { pt: edge }, h: .Fixed { pt: edge }, style: well }) { mut v =>
+                        if !draw_thumb(s, picked[i], edge, edge, false, mut v) {
+                            let (icon, tint) = symbol_for_object(picked[i].info, p)
+                            v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => symbol(mut v, "icon", icon, 16.0, tint) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let title = ink(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
+    v.text("title", "${picked.len()} items", title)
+    v.col("facts", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { mut v =>
+        fact(mut v, "size", "Total size", transfer.format_bytes(bytes), p)
+        if photos > 0u64 { fact(mut v, "photos", "Images", "${photos}", p) }
+        if videos > 0u64 { fact(mut v, "videos", "Videos", "${videos}", p) }
+        if others > 0u64 { fact(mut v, "others", "Other", "${others}", p) }
+        fact(mut v, "copied", "On your Mac", "${copied}", p)
+    }
+}
+
+priv fn fact(mut v: ui.View<Msg>, key: str, label: str, value: str, p: Palette) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        let name = ink(mut v, 12.0, ui.FACE_REGULAR, p.text3)
+        let text = v.style(ui.Style { font: figures(12.0, ui.FACE_REGULAR), color: .Some(p.text) })
+        v.text_box("label", label, .Fixed { pt: 78.0 }, .Hug, name)
+        v.text_box("value", value, .Fill, .Hug, text)
+    }
+}

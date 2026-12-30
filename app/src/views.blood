@@ -1,0 +1,410 @@
+/// The window: sidebar, header, content and action bar, with menus and sheets above them.
+namespace blood_drain
+
+// Fields that `update` moves the keyboard focus to.
+priv fn panel_id() -> ui.Id { ui.key("root").child("shell").child("workspace").child("panel") }
+pub fn search_field_id() -> ui.Id { panel_id().child("header").child("search").child("field") }
+pub fn content_scroll_id(s: AppState) -> ui.Id { panel_id().child("body").child("content").child("scroll_${s.view_gen}") }
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let p = palette(s.dark)
+    let connected = s.conn is .Connected { .. }
+    // With real window glass behind it, the backdrop only tints what shows through.
+    let root = v.style(ui.Style { bg: .Some(if s.glass && connected { p.base.with_alpha(if p.dark { 0.66 } else { 0.92 }) } else { p.base }) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        shortcuts(s, mut v)
+        if connected {
+            v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_sidebar(s, p, mut v)
+                let inset = ui.Insets { top: PANEL_INSET, right: PANEL_INSET, bottom: PANEL_INSET }
+                v.col("workspace", ui.Box { w: .Fill, h: .Fill, pad: inset }) { mut v =>
+                    draw_panel(s, p, mut v)
+                }
+            }
+        } else {
+            draw_welcome(s, p, mut v)
+        }
+        draw_menu(s, p, mut v)
+        draw_sheets(s, p, mut v)
+        draw_palette(s, p, mut v)
+        draw_toasts(s, p, mut v)
+    }
+}
+
+priv fn shortcuts(s: AppState, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(.Char { ch: 'k' }, cmd, .OpenPalette)
+    v.key(.Char { ch: 'a' }, cmd, .SelectAll)
+    v.key(.Char { ch: 'b' }, cmd, .OpenBackupModal)
+    v.key(.Char { ch: 'd' }, cmd, .OpenDrainModal)
+    v.key(.Char { ch: 'f' }, cmd, .FocusSearch)
+    v.key(.Char { ch: 'q' }, cmd, .Quit)
+    v.key(.Char { ch: 'r' }, cmd, .Refresh)
+    v.key(.Char { ch: 'u' }, cmd, .SendFilesToPhone)
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .OpenNewFolderModal)
+    v.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, .ToggleTheme)
+    v.key(.Escape, plain, .ClearSelection)
+    if !(s.conn is .Connected { .. }) { return }
+    let sections = library()
+    let digits: [u32; 7] = ['1', '2', '3', '4', '5', '6', '7']
+    for i in 0..7u64 { v.key(.Char { ch: digits[i] }, cmd, .SelectNav { section: sections[i] }) }
+    v.key(.Backspace, cmd, .OpenDeleteSelected)
+    v.key(.Up, cmd, .GoParent)
+    v.key(.Space, plain, .ToggleInspector)
+    v.key(.Enter, plain, .Primary)
+    let steps: [(ui.KeyIn, Step); 4] = [(.Left, .Left), (.Right, .Right), (.Up, .Up), (.Down, .Down)]
+    for i in 0..4u64 {
+        v.key(steps[i].0, plain, .MoveCursor { step: steps[i].1, extend: false })
+        v.key(steps[i].0, shift, .MoveCursor { step: steps[i].1, extend: true })
+    }
+}
+
+// Sidebar
+
+priv fn draw_sidebar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let pad = ui.Insets { left: 10.0, top: 46.0, right: 10.0, bottom: 10.0 }
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 14.0, pad }) { mut v =>
+        draw_device(s, p, mut v)
+        v.scroll("nav", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("inner", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                let sections = library()
+                for i in 0..7u64 {
+                    let n = s.counts[i]
+                    nav_row(mut v, "nav_${i}", sections[i].icon(), sections[i].title(), if n > 0u64 { "${n}" } else { "" },
+                        s.nav == sections[i], i == 0u64 && n > 0u64, s.glass, p, .SelectNav { section: sections[i] })
+                }
+                nav_heading(mut v, "phone", "On the phone", p)
+                for i in 0..s.storages.len() {
+                    let st = s.storages[i]
+                    let section = NavSection.Storage { storage_id: st.storage_id }
+                    nav_row(mut v, "store_${i}", if i == 0u64 { "internaldrive" } else { "sdcard" }, storage_title(st, i), "",
+                        s.nav == section, false, s.glass, p, .SelectNav { section })
+                }
+                nav_heading(mut v, "mac", "On this Mac", p)
+                let waiting = match s.sync_plan { .Some(plan) => plan.pending_count(), .None => 0u64 }
+                nav_row(mut v, "backup", "arrow.triangle.2.circlepath", "Folder backup", if waiting > 0u64 { "${waiting}" } else { "" },
+                    s.modal == .BackupSync, false, s.glass, p, .OpenBackupModal)
+                nav_row(mut v, "dest", "folder", "Drained files", "", false, false, s.glass, p, .RevealDestInFinder)
+                v.describe_label("Show ${short_mac_path(s.dest_dir)} in Finder")
+            }
+        }
+        // It also installs on quit, so this only offers to do that now.
+        if s.update is .Ready { version } && !s.progress.active {
+            nav_row(mut v, "update", "arrow.triangle.2.circlepath.circle", "Restart to update", "", false, false, s.glass, p, .RestartToUpdate)
+            v.describe_label("Restart to update to version ${version}")
+        }
+    }
+}
+
+priv fn nav_heading(mut v: ui.View<Msg>, key: str, title: str, p: Palette) {
+    let st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(p.text3), pad: ui.Insets { left: 10.0, top: 18.0, bottom: 5.0 } })
+    v.text(key, title, st)
+}
+
+priv fn nav_row(
+    mut v: ui.View<Msg>, key: str, icon: str, title: str, count: str,
+    active: bool, hot: bool, glass: bool, p: Palette, move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.side(glass, if p.dark { 0.10 } else { 0.085 }) } else { ui.Color.clear() })
+        hover_bg: .Some(p.side(glass, if active { 0.12 } else { 0.05 }))
+        pressed_bg: .Some(p.side(glass, 0.14))
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets { left: 9.0, right: 10.0 }
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        symbol(mut v, "icon", icon, 13.5, if active { p.text } else { p.text2 })
+        let label = ink(mut v, 13.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if active { p.text } else { p.text2 })
+        v.text_box("label", title, .Fill, .Fixed { pt: 17.0 }, label)
+        if !count.is_empty() {
+            let tally = v.style(ui.Style { font: figures(12.0, if hot { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(if hot { p.accent_text } else { p.text3 }) })
+            v.text("count", count, tally)
+        }
+    }
+}
+
+priv fn draw_device(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let .Connected { model, speed_label, is_demo, .. } = s.conn else { return }
+    let cap: u64 = 0u64
+    let used: u64 = 0u64
+    let free: u64 = 0u64
+    if !s.storages.is_empty() {
+        cap = s.storages[0].max_capacity
+        used = s.storages[0].used_bytes()
+        free = s.storages[0].free_space_bytes
+    }
+    let st = v.style(ui.Style {
+        hover_bg: .Some(p.side(s.glass, 0.05))
+        bg: .Some(ui.Color.clear())
+        radius: 10.0
+        corners: .Squircle
+        pad: ui.Insets { left: 9.0, top: 8.0, right: 10.0, bottom: 8.0 }
+    })
+    v.row("device", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.on_click(.OpenMenu { menu: .Device { x: 10.0, y: 116.0 } })
+        v.describe_label("${model}, ${transfer.format_bytes(free)} free")
+        let level = v.spring("used", if cap > 0u64 { used.to_f32() / cap.to_f32() } else { 0.0 }, motion.DRIFT)
+        draw_vessel(mut v, "vessel", 27.0, 52.0, level, false, .None, p, p.base)
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let name = ink(mut v, 13.5, ui.FACE_SEMIBOLD, p.text)
+            let line = ink(mut v, 12.0, ui.FACE_REGULAR, p.text2)
+            let small = ink(mut v, 11.0, ui.FACE_REGULAR, p.text3)
+            v.text_box("model", model, .Fill, .Fixed { pt: 18.0 }, name)
+            if cap > 0u64 { v.text_box("free", "${transfer.format_bytes(free)} free", .Fill, .Fixed { pt: 16.0 }, line) }
+            v.text_box("link", if is_demo { "Demo phone" } else { speed_label }, .Fill, .Fixed { pt: 15.0 }, small)
+        }
+        symbol(mut v, "more", "chevron.up.chevron.down", 9.5, p.text3)
+    }
+}
+
+pub fn last_path_part(path: str) -> str {
+    let end = path.len()
+    let at = 0u64
+    for i in 0..end {
+        if path.byte(i) == '/' && i + 1u64 < end { at = i + 1u64 }
+    }
+    let tail: view str = path[at..end]
+    tail.to_owned()
+}
+
+// Content panel
+
+priv fn draw_panel(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.panel)
+        border: .Some(p.line(p.panel))
+        border_w: 1.0
+        radius: 12.0
+        clip_children: true
+        shadow_blur: if p.dark { 0.0 } else { 10.0 }
+        shadow_dy: if p.dark { 0.0 } else { 2.0 }
+        shadow_alpha: if p.dark { 0.0 } else { 0.05 }
+    })
+    v.col("panel", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+        draw_header(s, p, mut v)
+        hairline(mut v, "under_header", p, p.panel)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("content", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_content(s, p, mut v) }
+            if s.inspector_open { draw_inspector(s, p, mut v) }
+        }
+        hairline(mut v, "over_bar", p, p.panel)
+        draw_action_bar(s, p, mut v)
+    }
+}
+
+priv fn draw_header(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let browsing = s.nav is .Storage { .. }
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: 4.0, pad: ui.Insets { left: GRID_PAD, right: 12.0 } }) { mut v =>
+        let title = ink(mut v, 15.0, ui.FACE_SEMIBOLD, p.text)
+        if browsing {
+            draw_crumbs(s, p, mut v)
+        } else {
+            v.text("title", s.nav.title(), title)
+            v.describe_heading()
+        }
+        if !s.items.is_empty() {
+            let count = v.style(ui.Style { font: figures(13.0, ui.FACE_REGULAR), color: .Some(p.text3), pad: ui.Insets { left: 6.0, top: 1.0 } })
+            v.text("count", "${s.items.len()}", count)
+        }
+        if s.loading {
+            v.row("busy", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 8.0 } }) { mut v => ui.kit.spinner(mut v, "spin", 12.0, p.text3) }
+        }
+        v.space()
+        draw_search(s, p, mut v)
+        v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+        if browsing { icon_button(mut v, "mkdir", "New folder", "folder.badge.plus", false, p, p.panel, .OpenNewFolderModal) }
+        let menu_x = v.width() - PANEL_INSET - 12.0 - 30.0 * 3.0 - 12.0 - 200.0
+        icon_button(mut v, "sort", "Sort by", "arrow.up.arrow.down", s.menu is .Sort { .. }, p, p.panel, .OpenMenu { menu: .Sort { x: menu_x, y: PANEL_INSET + HEADER_H - 4.0 } })
+        icon_button(mut v, "grid", "Show as grid", "square.grid.2x2", s.view_mode == .Grid, p, p.panel, .SetViewMode { mode: .Grid })
+        icon_button(mut v, "list", "Show as list", "list.bullet", s.view_mode == .List, p, p.panel, .SetViewMode { mode: .List })
+        icon_button(mut v, "details", "Show details", "sidebar.right", s.inspector_open, p, p.panel, .ToggleInspector)
+    }
+}
+
+priv fn draw_crumbs(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let n = s.crumbs.len()
+    // Deep paths keep the last three folders. ⌘↑ walks back up through the rest.
+    let from = if n > 3u64 { n - 3u64 } else { 0u64 }
+    for i in from..n {
+        let here = i + 1u64 == n
+        if i > from { symbol(mut v, "sep_${i}", "chevron.right", 9.5, p.text3) }
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(if here { ui.Color.clear() } else { p.tint(p.panel, 0.07) })
+            radius: 6.0
+            font: ui.Font.sized(15.0, if here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+            color: .Some(if here { p.text } else { p.text2 })
+            pad: if i == from { ui.Insets { right: 5.0, top: 4.0, bottom: 4.0 } } else { ui.Insets.xy(5.0, 4.0) }
+        })
+        let name = if i == 0u64 && s.crumbs[i].name == "Internal shared storage" { "Internal storage" } else { s.crumbs[i].name.clone() }
+        v.button_styled("crumb_${i}", name, st, .JumpCrumb { index: i })
+    }
+}
+
+priv fn draw_search(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let fill = p.tint(p.panel, if p.dark { 0.055 } else { 0.05 })
+    let box = v.style(ui.Style { bg: .Some(fill), radius: 8.0, corners: .Squircle, pad: ui.Insets { left: 9.0, right: 6.0 } })
+    v.row("search", ui.Box { w: .Fixed { pt: 208.0 }, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: box }) { mut v =>
+        symbol(mut v, "icon", "magnifyingglass", 12.0, p.text3)
+        let text = v.style(ui.Style {
+            bg: .Some(fill)
+            border: .Some(ui.Color.clear())
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            color: .Some(if s.search.is_empty() { p.text3 } else { p.text })
+            caret_ink: .Some(p.accent_text)
+            pad: ui.Insets.xy(0.0, 3.0)
+        })
+        v.field("field", "Search", s.search, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 }, style: text }, { move next => .SearchChanged { query: next } })
+        v.on_key(.Enter, ui.Mods {}, .LeaveSearch)
+        v.on_key(.Down, ui.Mods {}, .LeaveSearch)
+        if s.search.is_empty() {
+            keycaps(mut v, "caps", ["⌘", "F"], p.text2, fill, 0.10)
+        } else {
+            icon_button(mut v, "clear", "Clear search", "xmark.circle.fill", false, p, fill, .SearchChanged { query: "" })
+        }
+    }
+}
+
+// Menus
+
+priv const MENU_W: f32 = 228.0
+
+priv fn menu_item(mut v: ui.View<Msg>, key: str, icon: str, label: str, hint: str, danger: bool, p: Palette, move msg: Msg) {
+    let fg = if danger { p.danger } else { p.text }
+    let st = v.style(ui.Style {
+        bg: .Some(p.raised), hover_bg: .Some(p.tint(p.raised, 0.09)), pressed_bg: .Some(p.tint(p.raised, 0.14))
+        radius: 6.0, corners: .Squircle, pad: ui.Insets { left: 8.0, right: 9.0 }
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        // Rows without an icon keep its place, so labels line up under a checkmark.
+        symbol(mut v, "icon", if icon.is_empty() { "checkmark" } else { icon }, 12.5, if icon.is_empty() { ui.Color.clear() } else if danger { p.danger } else { p.text2 })
+        let text = ink(mut v, 13.0, ui.FACE_REGULAR, fg)
+        v.text_box("label", label, .Fill, .Fixed { pt: 17.0 }, text)
+        if !hint.is_empty() {
+            let keys = ink(mut v, 12.0, ui.FACE_REGULAR, p.text3)
+            v.text("hint", hint, keys)
+        }
+    }
+}
+
+priv fn menu_rule(mut v: ui.View<Msg>, key: str, p: Palette) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(8.0, 5.0) }) { mut v => hairline(mut v, "line", p, p.raised) }
+}
+
+/// Everything that floats shares this surface.
+priv fn floating(p: Palette, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.raised)
+        border: .Some(p.tint(p.raised, if p.dark { 0.12 } else { 0.10 }))
+        border_w: 1.0
+        radius
+        corners: .Squircle
+        shadow_blur: 30.0
+        shadow_dy: 14.0
+        shadow_alpha: if p.dark { 0.55 } else { 0.20 }
+    }
+}
+
+priv fn draw_menu(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    if s.menu is .None { return }
+    let (x, y, tall): (f32, f32, f32) = match s.menu {
+        .File { x, y, .. } => (x, y, 190.0)
+        .Sort { x, y } => (x, y, 124.0)
+        .Device { x, y } => (x, y, 170.0)
+        .None => (0.0, 0.0, 0.0)
+    }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true })
+    let left = std.num.max<f32>(std.num.min<f32>(x, v.width() - MENU_W - 8.0), 8.0)
+    let top = std.num.max<f32>(std.num.min<f32>(y, v.height() - tall - 8.0), 8.0)
+    v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: clear })
+        v.on_click(.CloseMenu)
+        v.on_right_click(.CloseMenu)
+        v.decorative()
+        v.col("at", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left, top } }) { mut v =>
+            let card = v.style(ui.Style { pad: ui.Insets.all(5.0), blocks_input: true, ..floating(p, 10.0) })
+            v.col("card", ui.Box { w: .Fixed { pt: MENU_W }, h: .Hug, style: card }) { mut v =>
+                match s.menu {
+                    .File { handle, .. } => file_menu(s, handle, p, mut v)
+                    .Sort { .. } => {
+                        sort_item(mut v, "date", "Newest first", .DateDesc, s.sort_by, p)
+                        sort_item(mut v, "name", "Name", .NameAsc, s.sort_by, p)
+                        sort_item(mut v, "size", "Largest first", .SizeDesc, s.sort_by, p)
+                        sort_item(mut v, "kind", "Kind", .KindAsc, s.sort_by, p)
+                    }
+                    .Device { .. } => {
+                        menu_item(mut v, "refresh", "arrow.clockwise", "Refresh files", "⌘R", false, p, .Refresh)
+                        menu_item(mut v, "send", "arrow.up", "Send files to phone…", "⌘U", false, p, .SendFilesToPhone)
+                        if s.conn is .Connected { is_demo: true, .. } {
+                            menu_item(mut v, "lab", "bolt.horizontal", "Simulate USB faults…", "", false, p, .OpenFaultLab)
+                        }
+                        menu_rule(mut v, "rule", p)
+                        menu_item(mut v, "theme", if p.dark { "sun.max" } else { "moon" }, if p.dark { "Light appearance" } else { "Dark appearance" }, "⇧⌘L", false, p, .ToggleTheme)
+                        menu_item(mut v, "eject", "eject", "Eject", "", false, p, .DisconnectDevice)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn sort_item(mut v: ui.View<Msg>, key: str, label: str, sort: SortBy, current: SortBy, p: Palette) {
+    menu_item(mut v, key, if sort == current { "checkmark" } else { "" }, label, "", false, p, .SetSort { sort })
+}
+
+priv fn file_menu(s: AppState, handle: u32, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(it) = s.find_item(handle) else { return }
+    let many = s.selected.len() > 1u64
+    if it.info.is_folder() && !many {
+        menu_item(mut v, "open", "folder", "Open", "⏎", false, p, .OpenItem { handle })
+    } else {
+        if !s.progress.active {
+            menu_item(mut v, "copy", "arrow.down", if many { "Copy ${s.selected.len()} to Mac" } else { "Copy to Mac" }, "⏎", false, p, .CopySelectedToMac)
+        }
+        if !many { menu_item(mut v, "info", "info.circle", "Show details", "Space", false, p, .OpenItem { handle }) }
+    }
+    if !many { menu_item(mut v, "rename", "pencil", "Rename…", "", false, p, .OpenRenameModal { handle }) }
+    menu_rule(mut v, "rule", p)
+    menu_item(mut v, "delete", "trash", "Delete from phone…", "⌘⌫", true, p, .OpenDeleteSelected)
+}
+
+// Toasts
+
+priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    if s.toasts.is_empty() { return }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    let pad = ui.Insets { right: PANEL_INSET + 14.0, bottom: PANEL_INSET + BAR_H + 14.0 }
+    v.col("toasts", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, gap: 8.0, pad, style: layer }) { mut v =>
+        let items = s.toasts.items()
+        for i in 0..items.len() {
+            let t = items[i]
+            let (icon, tint) = match t.tone {
+                .Success => ("checkmark.circle.fill", p.ok)
+                .Warning => ("exclamationmark.triangle.fill", p.warn)
+                .Error => ("xmark.octagon.fill", p.danger)
+                _ => ("info.circle.fill", p.text2)
+            }
+            let card = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 11.0, right: 8.0, bottom: 11.0 }, fade_enter: true, fade_exit: true, enter_dy: 8.0, blocks_input: true, ..floating(p, 12.0) })
+            v.row_ix(t.id, ui.Box { w: .Fixed { pt: 336.0 }, h: .Hug, align: .Center, gap: 11.0, style: card }) { mut v =>
+                symbol(mut v, "icon", icon, 15.0, tint)
+                v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    let title = ink(mut v, 13.0, ui.FACE_MEDIUM, p.text)
+                    let detail = ink(mut v, 12.0, ui.FACE_REGULAR, p.text2)
+                    v.text_box("title", t.title, .Fill, .Hug, title)
+                    v.describe_live_polite()
+                    if !t.detail.is_empty() { v.text_box("detail", t.detail, .Fill, .Hug, detail) }
+                }
+                icon_button(mut v, "close", "Dismiss", "xmark", false, p, p.raised, .DismissToast { id: t.id })
+            }
+        }
+    }
+}

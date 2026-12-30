@@ -1,0 +1,124 @@
+/// The bar along the bottom always answers one question: what happens next? It offers the Drain,
+/// the current selection, a running transfer, or its receipt, with the main action at the right.
+namespace blood_drain
+
+priv fn draw_action_bar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.stack("bar", ui.Box { w: .Fill, h: .Fixed { pt: BAR_H } }) { mut v =>
+        if s.progress.active {
+            let k = v.spring("bar_progress", progress_fraction(s), motion.REFLOW)
+            let fill = v.style(ui.Style { bg: .Some(p.accent) })
+            let width = content_width(s.win_w, false) - 2.0
+            v.rect("progress", ui.Box { w: .Fixed { pt: std.num.max<f32>(width * k, 1.0) }, h: .Fixed { pt: 2.0 }, style: fill })
+            v.decorative()
+        }
+        v.row("row", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: GRID_PAD, right: 12.0 } }) { mut v =>
+            draw_next_step(s, p, p.panel, true, mut v)
+        }
+    }
+}
+
+pub fn progress_fraction(s: AppState) -> f32 {
+    let g = s.progress
+    if g.grand_total == 0u64 { 0.0 } else { ui.clamp01(g.total_bytes.to_f32() / g.grand_total.to_f32()) }
+}
+
+/// One line, or a line and a quieter one beneath it.
+priv fn bar_text(mut v: ui.View<Msg>, title: str, detail: str, p: Palette) {
+    v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+        let head = v.style(ui.Style { font: figures(13.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+        let body = v.style(ui.Style { font: figures(12.0, ui.FACE_REGULAR), color: .Some(p.text2) })
+        v.text_box("title", title, .Fill, .Fixed { pt: 17.0 }, head)
+        if !detail.is_empty() { v.text_box("detail", detail, .Fill, .Fixed { pt: 16.0 }, body) }
+    }
+}
+
+/// `docked` is the bar in the main panel. The welcome screen floats the same content on a card.
+priv fn draw_next_step(s: AppState, p: Palette, surface: ui.Color, docked: bool, mut v: ui.View<Msg>) {
+    let roomy = !docked || content_width(s.win_w, false) > 760.0
+    if s.progress.active {
+        let g = s.progress
+        let verb = if g.is_upload { "Sending" } else { "Copying" }
+        let at = std.num.min<u64>(g.file_index + 1u64, g.total_files)
+        bar_text(mut v, "${verb} ${at} of ${g.total_files}", last_path_part(g.current_file), p)
+        if roomy { draw_throughput(mut v, "trace", s.speed_samples.view_of(), 120.0, 28.0, p) }
+        let left = g.grand_total - std.num.min<u64>(g.grand_total, g.total_bytes)
+        let rate = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right) }, color: .Some(p.text2) })
+        v.text_box("rate", if g.speed_bps == 0u64 { "" } else { "${transfer.format_speed(g.speed_bps)}, ${eta_words(left, g.speed_bps)}" }, .Fixed { pt: 164.0 }, .Fixed { pt: 16.0 }, rate)
+        v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+        push_button(mut v, "stop", "Stop", "", [], .Quiet, p, surface, .CancelTransfer)
+        return
+    }
+
+    if s.receipt is .Some(r) {
+        draw_receipt_line(s, r, p, surface, roomy, mut v)
+        return
+    }
+
+    let (count, bytes) = selection_stats(s)
+    if count > 0u64 {
+        bar_text(mut v, "${plural(count, "file")} selected", if s.selected.len() > count { "${transfer.format_bytes(bytes)}, folders are not copied" } else { transfer.format_bytes(bytes) }, p)
+        let undo: Vec<str> = if roomy { ["esc"] } else { [] }
+        push_button(mut v, "clear", "Deselect", "", undo.view_of(), .Ghost, p, surface, .ClickAway)
+        push_button(mut v, "copy", "Copy to Mac", "", ["⏎"], .Flow, p, surface, .CopySelectedToMac)
+        return
+    }
+
+    let plan = s.drain_plan
+    if s.catalog.is_empty() && s.loading {
+        bar_text(mut v, "Reading files…", "", p)
+    } else if plan.items.is_empty() {
+        symbol(mut v, "done", "checkmark.circle.fill", 14.0, p.ok)
+        bar_text(mut v, "Up to date", "", p)
+    } else {
+        bar_text(mut v, plural(plan.total_new(), "new file"), "${transfer.format_bytes(plan.total_bytes)} to ${short_mac_path(s.dest_dir)}", p)
+    }
+    push_button(mut v, "actions", "Actions", "", ["⌘", "K"], .Ghost, p, surface, .OpenPalette)
+    if !plan.items.is_empty() {
+        push_button(mut v, "drain", "Drain", "", ["⏎"], .Flow, p, surface, .OpenDrainModal)
+    }
+}
+
+/// How a finished transfer went: icon, tint, headline, and what it means for the user.
+pub fn receipt_words(r: transfer.TransferReceipt) -> (bool, str, str) {
+    let safe = "${plural(r.copied_count, "file")} safely on your Mac"
+    if r.disconnected {
+        return (false, "The phone was unplugged", "${safe}, ${r.remaining_count} to go.")
+    }
+    if r.cancelled { return (false, "Stopped", "${safe}. Nothing was deleted.") }
+    if r.failed_count > 0u64 {
+        let why = if r.errors.is_empty() { "${safe}." } else { r.errors[0].clone() }
+        return (false, "${plural(r.failed_count, "file")} could not be copied", why)
+    }
+    if r.copied_count == 0u64 { return (true, "Nothing left to copy", "${plural(r.skipped_count, "file")} already on your Mac.") }
+    (true, "${plural(r.copied_count, "file")} copied", "${transfer.format_bytes(r.total_bytes_copied)}, every file arrived complete.")
+}
+
+/// Freeing space is offered only for copies verified on this connection.
+pub fn can_free_space(s: AppState, r: transfer.TransferReceipt) -> bool {
+    !r.verified.is_empty() && !r.disconnected && r.session_gen == s.session_gen && s.conn is .Connected { .. }
+}
+
+pub fn receipt_target(r: transfer.TransferReceipt) -> str {
+    if !r.last_dest_path.is_empty() { r.last_dest_path.clone() } else { r.dest_dir.clone() }
+}
+
+priv fn draw_receipt_line(s: AppState, r: transfer.TransferReceipt, p: Palette, surface: ui.Color, roomy: bool, mut v: ui.View<Msg>) {
+    let (good, title, detail) = receipt_words(r)
+    symbol(mut v, "result", if good { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 15.0, if good { p.ok } else { p.warn })
+    v.spacer("gap", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
+    bar_text(mut v, title, detail, p)
+    if can_free_space(s, r) && roomy { push_button(mut v, "free", "Free up space…", "", [], .Ghost, p, surface, .OpenFreeSpaceConfirm) }
+    let target = receipt_target(r)
+    if !target.is_empty() && r.copied_count > 0u64 { push_button(mut v, "finder", "Show in Finder", "", [], .Quiet, p, surface, .RevealPathInFinder { path: target }) }
+    if r.disconnected && r.device_serial.starts_with("DEMO-") {
+        push_button(mut v, "again", "Reconnect", "", [], .Flow, p, surface, .ReconnectDemo)
+    }
+    icon_button(mut v, "close", "Dismiss", "xmark", false, p, surface, .DismissReceipt)
+}
+
+/// "about 22 s", "under a second".
+pub fn eta_words(bytes: u64, bps: u64) -> str {
+    let raw = transfer.format_eta(bytes, bps)
+    if raw == "< 1 s" { return "under a second" }
+    raw.replace("~", "about ")
+}

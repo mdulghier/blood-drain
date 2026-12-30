@@ -1,0 +1,11 @@
+/// Atomic streaming transfers, checksum verification, filename sanitization, and import journal.
+Package {
+    name: "transfer"
+    deps: [
+        Dep { name: "ptp" }
+        Dep { name: "mtp" }
+    ]
+    test_deps: [
+        Dep { name: "demo" }
+    ]
+}

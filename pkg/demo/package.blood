@@ -1,0 +1,10 @@
+/// Wire-level virtual Android MTP responder and fault-injection lab.
+Package {
+    name: "demo"
+    caps: []
+    deps: [
+        Dep { name: "ptp" }
+        Dep { name: "mtp" }
+        Dep { name: "image", source: .Blood }
+    ]
+}

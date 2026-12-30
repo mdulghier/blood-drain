@@ -1,0 +1,20 @@
+/// Pure-Blood libusb-1.0 FFI transport for macOS USB MTP devices (zero custom C).
+Package {
+    name: "usb"
+    caps: []
+    deps: [
+        Dep { name: "ptp" }
+    ]
+    ffi: Ffi {
+        symbols: ["libusb_*"]
+        macos: Link {
+            libs: ["usb-1.0"]
+            ld_flags: [
+                "-L/opt/homebrew/lib",
+                "-L/usr/local/lib",
+                "-Wl,-rpath,/opt/homebrew/lib",
+                "-Wl,-rpath,/usr/local/lib",
+            ]
+        }
+    }
+}

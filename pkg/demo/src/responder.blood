@@ -1,0 +1,959 @@
+/// Wire-level Virtual Android MTP 1.1 Responder implementing `ptp.BulkPipe`.
+///
+/// Speaks genuine binary PTP/MTP 1.1 containers over `DemoPipe` so both automated tests and the
+/// interactive Demo Phone mode exercise the exact same production `ptp` + `mtp` + `transfer` code
+/// as a physical USB-connected Android device.
+namespace demo
+
+/// Developer fault-injection knobs for protocol and transfer resilience testing.
+@derive(Copy, Eq, Show)
+pub struct FaultConfig {
+    /// USB Bulk endpoint `wMaxPacketSize` (512 for USB 2.0 HS, 1024 for USB 3.x SS).
+    pub max_packet_size: u32 = 512u32
+    /// Force separate 12-byte Data headers instead of combined header+payload packets.
+    pub split_headers: bool = false
+    /// Simulate `OperationNotSupported` for `GetObjectPropList` to test fallback.
+    pub disable_prop_list: bool = false
+    /// Simulate missing thumbnails (`NoThumbnailPresent`).
+    pub disable_thumbs: bool = false
+    /// Simulate a full storage on upload (`RESP_STORE_FULL`).
+    pub store_full: bool = false
+    /// Inject a single Bulk IN stall before clearing halt.
+    pub stall_next_read: bool = false
+    /// Inject a single `RESP_DEVICE_BUSY` response.
+    pub busy_next_cmd: bool = false
+    /// Simulate USB cable disconnect after delivering this many data-phase bytes (None = disabled).
+    pub disconnect_after_bytes: Option<u64> = .None
+}
+
+/// Virtual file payload source: either concrete bytes or a deterministic lazy generator
+/// (enabling a 5 GiB 4K video file with zero RAM overhead!).
+@derive(Eq, Show)
+pub enum Payload {
+    Bytes { pub data: Vec<u8> }
+    LazyPattern { pub size: u64, pub seed: u8 }
+}
+
+/// Stored virtual MTP object inside the Demo Phone.
+pub struct VirtualObject {
+    pub info: mtp.ObjectInfo
+    pub payload: Payload
+    pub thumb: Option<Vec<u8>> = .None
+}
+
+/// Pending upload prepared by `SendObjectInfo` awaiting `SendObject`.
+struct PendingUpload {
+    pub handle: u32
+    pub storage_id: u32
+    pub parent: u32
+    pub info: mtp.ObjectInfo
+}
+
+/// Active streaming read for arbitrarily large lazy objects (e.g. 5 GiB 4K video) without buffering in RAM.
+@derive(Copy)
+struct LazyStream {
+    pub tx_id: u32
+    pub offset: u64
+    pub total_size: u64
+    pub seed: u8
+    pub needs_zlp: bool
+    pub zlp_sent: bool
+}
+
+/// Complete virtual Android MTP responder state machine.
+pub struct Responder {
+    pub device: mtp.DeviceInfo
+    pub storages: Vec<mtp.StorageInfo>
+    pub objects: Vec<VirtualObject>
+    pub next_handle: u32 = 1000u32
+    pub session_open: bool = false
+    pub faults: FaultConfig = FaultConfig {}
+    pub disconnected: bool = false
+    pub data_bytes_sent: u64 = 0u64
+    pub halt_clears: u64 = 0u64
+    priv rx_buf: Vec<u8> = []
+    priv tx_queue: Vec<Vec<u8>> = []
+    priv tx_head: u64 = 0u64
+    priv lazy_stream: Option<LazyStream> = .None
+    priv pending_upload: Option<PendingUpload> = .None
+    priv expecting_out_data_op: Option<(u16, u32, Vec<u32>)> = .None
+    priv out_data_expected_total: Option<u64> = .None
+    priv out_data_buf: Vec<u8> = []
+}
+
+/// Builds the default Pixel 10 Pro Demo Phone with realistic Camera Roll, Videos, Screenshots,
+/// Downloads, Documents, Unicode filenames, a 5 GiB lazy 4K video, and dual storages (Internal + SD).
+pub fn Responder.pixel_demo() -> Responder {
+    let ops: Vec<u16> = [
+        ptp.OP_GET_DEVICE_INFO,
+        ptp.OP_OPEN_SESSION,
+        ptp.OP_CLOSE_SESSION,
+        ptp.OP_GET_STORAGE_IDS,
+        ptp.OP_GET_STORAGE_INFO,
+        ptp.OP_GET_NUM_OBJECTS,
+        ptp.OP_GET_OBJECT_HANDLES,
+        ptp.OP_GET_OBJECT_INFO,
+        ptp.OP_GET_OBJECT,
+        ptp.OP_GET_THUMB,
+        ptp.OP_DELETE_OBJECT,
+        ptp.OP_SEND_OBJECT_INFO,
+        ptp.OP_SEND_OBJECT,
+        ptp.OP_GET_PARTIAL_OBJECT,
+        ptp.OP_GET_PARTIAL_OBJECT_64,
+        ptp.OP_GET_OBJECT_PROPS_SUPPORTED,
+        ptp.OP_GET_OBJECT_PROP_VALUE,
+        ptp.OP_SET_OBJECT_PROP_VALUE,
+        ptp.OP_GET_OBJECT_PROP_LIST,
+    ]
+    let device = mtp.DeviceInfo {
+        standard_version: 100u16
+        vendor_ext_id: 6u32
+        vendor_ext_version: 100u16
+        vendor_ext_desc: "microsoft.com: 1.0; android.com: 1.0;"
+        ops_supported: ops
+        manufacturer: "Google"
+        model: "Pixel 10 Pro"
+        device_version: "Android 17 (BP2A.261205)"
+        serial_number: "DEMO-PIXEL10-9F42"
+    }
+
+    let internal_id = 0x00010001u32
+    let sd_id = 0x00020001u32
+    let storages: Vec<mtp.StorageInfo> = [
+        mtp.StorageInfo {
+            storage_id: internal_id
+            storage_type: 3u16
+            filesystem_type: 2u16
+            access_capability: 0u16
+            max_capacity: 256000000000u64
+            free_space_bytes: 48600000000u64
+            free_space_objects: 0xFFFFFFFFu32
+            description: "Internal shared storage"
+            volume_label: "Pixel Internal"
+        },
+        mtp.StorageInfo {
+            storage_id: sd_id
+            storage_type: 4u16
+            filesystem_type: 2u16
+            access_capability: 0u16
+            max_capacity: 128000000000u64
+            free_space_bytes: 82400000000u64
+            free_space_objects: 0xFFFFFFFFu32
+            description: "SD Card"
+            volume_label: "SANDISK_128"
+        },
+    ]
+
+    let r = Responder {
+        device
+        storages
+        objects: []
+        next_handle: 100u32
+    }
+
+    // Internal storage folders
+    let dcim = r.add_folder(internal_id, ptp.HANDLE_ROOT, "DCIM", "20261201T080000")
+    let camera = r.add_folder(internal_id, dcim, "Camera", "20261229T093000")
+    let pictures = r.add_folder(internal_id, ptp.HANDLE_ROOT, "Pictures", "20261115T120000")
+    let screenshots = r.add_folder(internal_id, pictures, "Screenshots", "20261228T191000")
+    let downloads = r.add_folder(internal_id, ptp.HANDLE_ROOT, "Download", "20261227T142000")
+    let movies = r.add_folder(internal_id, ptp.HANDLE_ROOT, "Movies", "20261220T164500")
+    let documents = r.add_folder(internal_id, ptp.HANDLE_ROOT, "Documents", "20261218T110000")
+    let music = r.add_folder(internal_id, ptp.HANDLE_ROOT, "Music", "20261012T100000")
+
+    // SD Card folders
+    let sd_archive = r.add_folder(sd_id, ptp.HANDLE_ROOT, "Trips", "20260910T090000")
+    let sd_japan = r.add_folder(sd_id, sd_archive, "Japan_2026", "20260914T210000")
+
+    // Camera Roll photos (real encoded JPEG thumbnails & realistic JPEG payloads)
+    r.add_photo(internal_id, camera, "PXL_20261229_091422.jpg", "20261229T091422", 4032u32, 3024u32, SceneKind.Sunset, 1u64, 48200u64)
+    r.add_photo(internal_id, camera, "PXL_20261229_084110.jpg", "20261229T084110", 4032u32, 3024u32, SceneKind.Alpine, 2u64, 52100u64)
+    r.add_photo(internal_id, camera, "PXL_20261228_214805.jpg", "20261228T214805", 4032u32, 3024u32, SceneKind.TokyoNeon, 3u64, 61440u64)
+    r.add_photo(internal_id, camera, "PXL_20261228_163319.jpg", "20261228T163319", 4032u32, 3024u32, SceneKind.Botanical, 4u64, 39800u64)
+    r.add_photo(internal_id, camera, "café_espresso_morning.jpg", "20261228T101204", 3024u32, 4032u32, SceneKind.Espresso, 5u64, 44100u64)
+    r.add_photo(internal_id, camera, "PXL_20261227_231940.jpg", "20261227T231940", 4032u32, 3024u32, SceneKind.Aurora, 6u64, 55900u64)
+    r.add_photo(internal_id, camera, "PXL_20261226_152211.jpg", "20261226T152211", 4032u32, 3024u32, SceneKind.Architecture, 7u64, 47300u64)
+    r.add_photo(internal_id, camera, "PXL_20261225_174408.jpg", "20261225T174408", 4032u32, 3024u32, SceneKind.GoldenBeach, 8u64, 51200u64)
+
+    // Videos in Camera + Movies (including a realistic Unicode clip and a 5 GiB 4K RAW clip!)
+    r.add_video(internal_id, camera, "straße_rain_4k60.mp4", "20261228T185512", 3840u32, 2160u32, 42000u32, SceneKind.VideoCinema, 9u64, 327680u64)
+    r.add_video(internal_id, camera, "PXL_20261227_141033.mp4", "20261227T141033", 3840u32, 2160u32, 18500u32, SceneKind.Sunset, 10u64, 196608u64)
+    // Lazily generated 5 GiB (5,368,709,120 B) 4K ProRes-style video proving 64-bit ObjectSize (0xDC04) & 0xFFFFFFFF sentinel!
+    r.add_lazy_video(internal_id, movies, "Documentary_4K_Master_5GB.mp4", "20261220T164500", 3840u32, 2160u32, 1840000u32, SceneKind.Aurora, 11u64, 5368709120u64)
+
+    // Screenshots
+    r.add_photo(internal_id, screenshots, "Screenshot_20261229-090211.png", "20261229T090211", 1344u32, 2992u32, SceneKind.ScreenshotUi, 12u64, 28672u64)
+    r.add_photo(internal_id, screenshots, "Screenshot_20261227-194055.png", "20261227T194055", 1344u32, 2992u32, SceneKind.ScreenshotUi, 13u64, 31200u64)
+
+    // Downloads, Documents, Music
+    r.add_doc(internal_id, downloads, "BoardingPass_SFO_NRT.pdf", ptp.FMT_PDF, "20261227T142000", "PDF-1.7 Blood Drain sample boarding pass payload\nFlight NH7 SFO -> NRT Seat 14A\n")
+    r.add_doc(internal_id, downloads, "blood-v0.0.26-release-notes.md", ptp.FMT_TEXT, "20261226T112000", "# Blood v0.0.26\nFast incremental compiler, native Metal UI, zero-RC ownership.\n")
+    r.add_doc(internal_id, documents, "FieldNotes_2026.txt", ptp.FMT_TEXT, "20261218T110000", "USB-C MTP transfer verification notes.\nUnicode: café, 東京, naïve.\n")
+    r.add_doc(internal_id, music, "VoiceMemo_SynthIdea.flac", ptp.FMT_FLAC, "20261012T100000", "fLaC_SAMPLE_AUDIO_STREAM_BLOOD_DRAIN_0001")
+
+    // SD Card Japan photos (Unicode!)
+    r.add_photo(sd_id, sd_japan, "東京_渋谷_night.jpg", "20260914T210412", 4032u32, 3024u32, SceneKind.TokyoNeon, 14u64, 49200u64)
+    r.add_photo(sd_id, sd_japan, "京都_bamboo_trail.jpg", "20260913T102218", 4032u32, 3024u32, SceneKind.Botanical, 15u64, 46100u64)
+
+    r
+}
+
+/// Adds a virtual folder and returns its handle.
+pub fn Responder.add_folder(mut r: Responder, storage_id: u32, parent: u32, name: str, modified: str) -> u32 {
+    let h = r.next_handle
+    r.next_handle += 1u32
+    r.objects.push(VirtualObject {
+        info: mtp.ObjectInfo {
+            handle: h
+            storage_id
+            format: ptp.FMT_ASSOCIATION
+            parent
+            assoc_type: ptp.ASSOC_GENERIC_FOLDER
+            filename: name.clone()
+            capture_date: modified.clone()
+            modified_date: modified.clone()
+        }
+        payload: .Bytes { data: [] }
+    })
+    h
+}
+
+/// Adds a virtual photo with a real procedural JPEG thumbnail and realistic JPEG body.
+pub fn Responder.add_photo(
+    mut r: Responder,
+    storage_id: u32,
+    parent: u32,
+    name: str,
+    date: str,
+    w: u32,
+    h: u32,
+    scene: SceneKind,
+    seed: u64,
+    target_size: u64,
+) -> u32 {
+    let handle = r.next_handle
+    r.next_handle += 1u32
+    let thumb = make_thumb_jpeg(scene, seed)
+    let fmt = ptp.format_from_filename(name)
+    // Pad the valid JPEG bytes up to target_size (trailing comment/padding bytes after EOI stay decodable).
+    let body = thumb.clone()
+    while body.len() < target_size {
+        body.push(((body.len() + seed) % 251u64).to_u8())
+    }
+    let thumb_len = thumb.len().to_u32()
+    r.objects.push(VirtualObject {
+        info: mtp.ObjectInfo {
+            handle
+            storage_id
+            format: fmt
+            size: body.len()
+            thumb_format: ptp.FMT_EXIF_JPEG
+            thumb_size: thumb_len
+            thumb_width: 160u32
+            thumb_height: 120u32
+            image_width: w
+            image_height: h
+            parent
+            filename: name.clone()
+            capture_date: date.clone()
+            modified_date: date.clone()
+        }
+        payload: .Bytes { data: move body }
+        thumb: .Some(move thumb)
+    })
+    handle
+}
+
+/// Adds a virtual video with a real JPEG thumbnail and deterministic payload.
+pub fn Responder.add_video(
+    mut r: Responder,
+    storage_id: u32,
+    parent: u32,
+    name: str,
+    date: str,
+    w: u32,
+    h: u32,
+    duration_ms: u32,
+    scene: SceneKind,
+    seed: u64,
+    size: u64,
+) -> u32 {
+    let handle = r.next_handle
+    r.next_handle += 1u32
+    let thumb = make_thumb_jpeg(scene, seed)
+    let thumb_len = thumb.len().to_u32()
+    r.objects.push(VirtualObject {
+        info: mtp.ObjectInfo {
+            handle
+            storage_id
+            format: ptp.FMT_MP4
+            size
+            thumb_format: ptp.FMT_EXIF_JPEG
+            thumb_size: thumb_len
+            thumb_width: 160u32
+            thumb_height: 120u32
+            image_width: w
+            image_height: h
+            parent
+            filename: name.clone()
+            capture_date: date.clone()
+            modified_date: date.clone()
+            duration_ms
+        }
+        payload: .LazyPattern { size, seed: (seed % 251u64).to_u8() }
+        thumb: .Some(move thumb)
+    })
+    handle
+}
+
+/// Adds a huge lazily-generated video (e.g., 5 GiB) without allocating RAM.
+pub fn Responder.add_lazy_video(
+    mut r: Responder,
+    storage_id: u32,
+    parent: u32,
+    name: str,
+    date: str,
+    w: u32,
+    h: u32,
+    duration_ms: u32,
+    scene: SceneKind,
+    seed: u64,
+    size: u64,
+) -> u32 {
+    r.add_video(storage_id, parent, name, date, w, h, duration_ms, scene, seed, size)
+}
+
+/// Adds a small document/audio file with UTF-8 content.
+pub fn Responder.add_doc(
+    mut r: Responder,
+    storage_id: u32,
+    parent: u32,
+    name: str,
+    format: u16,
+    date: str,
+    content: str,
+) -> u32 {
+    let handle = r.next_handle
+    r.next_handle += 1u32
+    let data = std.bytes.of_str(content)
+    r.objects.push(VirtualObject {
+        info: mtp.ObjectInfo {
+            handle
+            storage_id
+            format
+            size: data.len()
+            parent
+            filename: name.clone()
+            capture_date: date.clone()
+            modified_date: date.clone()
+        }
+        payload: .Bytes { data: move data }
+    })
+    handle
+}
+
+/// Reconnects the responder after a simulated disconnect (clearing wire queues while preserving files!).
+pub fn Responder.reconnect(mut r: Responder) {
+    r.disconnected = false
+    r.data_bytes_sent = 0u64
+    r.rx_buf.clear()
+    r.tx_queue.clear()
+    r.tx_head = 0u64
+    r.lazy_stream = .None
+    r.pending_upload = .None
+    r.expecting_out_data_op = .None
+    r.out_data_expected_total = .None
+    r.out_data_buf.clear()
+    r.session_open = false
+}
+
+priv fn find_obj_idx(r: Responder, handle: u32) -> Option<u64> {
+    for i in 0..r.objects.len() {
+        if r.objects[i].info.handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn queue_data_and_resp(mut r: Responder, op: u16, tx_id: u32, data: [u8], resp_code: u16, resp_params: [u32]) {
+    let mps = if r.faults.max_packet_size > 0u32 { r.faults.max_packet_size.to_u64() } else { 512u64 }
+    let total_wire = ptp.HEADER_SIZE + data.len()
+    let wire_len: u32 = if total_wire >= ptp.SIZE_SENTINEL_32.to_u64() {
+        ptp.SIZE_SENTINEL_32
+    } else {
+        total_wire.to_u32()
+    }
+    let hdr_b = std.bytes.Bytes.with_capacity(ptp.HEADER_SIZE)
+    ptp.ContainerHeader.encode(ptp.ContainerHeader {
+        length: wire_len
+        kind: ptp.CONTAINER_DATA
+        code: op
+        tx_id
+    }, mut hdr_b)
+    let hdr_vec = std.bytes.Bytes.into_vec(move hdr_b)
+
+    if r.faults.split_headers {
+        r.tx_queue.push(move hdr_vec)
+        let off: u64 = 0u64
+        while off < data.len() {
+            let chunk = if data.len() - off > 65536u64 { 65536u64 } else { data.len() - off }
+            r.tx_queue.push(data[off .. off + chunk].to_vec())
+            off += chunk
+        }
+    } else {
+        let first_payload = if data.len() > 65536u64 - ptp.HEADER_SIZE { 65536u64 - ptp.HEADER_SIZE } else { data.len() }
+        let pkt = std.bytes.Bytes.with_capacity(ptp.HEADER_SIZE + first_payload)
+        pkt.push_bytes(hdr_vec.view_of())
+        pkt.push_bytes(data[0u64..first_payload])
+        r.tx_queue.push(std.bytes.Bytes.into_vec(move pkt))
+        let off = first_payload
+        while off < data.len() {
+            let chunk = if data.len() - off > 65536u64 { 65536u64 } else { data.len() - off }
+            r.tx_queue.push(data[off .. off + chunk].to_vec())
+            off += chunk
+        }
+    }
+
+    // If total wire container is an exact positive multiple of wMaxPacketSize, emit a ZLP!
+    if total_wire > 0u64 && (total_wire % mps) == 0u64 {
+        let zlp: Vec<u8> = []
+        r.tx_queue.push(move zlp)
+    }
+
+    r.tx_queue.push(ptp.encode_response(resp_code, tx_id, resp_params))
+}
+
+priv fn queue_resp(mut r: Responder, code: u16, tx_id: u32, params: [u32]) {
+    r.tx_queue.push(ptp.encode_response(code, tx_id, params))
+}
+
+priv fn handle_bulk_out(mut r: Responder, data: [u8]) fails { ptp.PtpError } {
+    if r.disconnected { fail .Disconnected }
+
+    // If we are currently receiving an OUT Data phase (SendObjectInfo / SendObject / SetObjectPropValue)
+    if r.expecting_out_data_op is .Some((op, tx_id, _)) {
+        // Ignore terminating ZLP once expected bytes are collected.
+        if data.is_empty() {
+            if r.out_data_expected_total is .Some(exp) && r.out_data_buf.len() >= exp {
+                let raw = std.mem.take(mut r.out_data_buf)
+                let saved = std.mem.take(mut r.expecting_out_data_op)
+                r.out_data_expected_total = .None
+                if move saved is .Some((sop, stx, sparams)) {
+                    finish_out_data_op(mut r, sop, stx, sparams.view_of(), raw.view_of())
+                }
+            }
+            return
+        }
+        r.out_data_buf.push_bytes(data)
+        if r.out_data_expected_total is .None && r.out_data_buf.len() >= ptp.HEADER_SIZE {
+            let hdr = ptp.decode_header(r.out_data_buf.view_of())?
+            if hdr.kind != ptp.CONTAINER_DATA || hdr.tx_id != tx_id {
+                r.expecting_out_data_op = .None
+                r.out_data_buf.clear()
+                queue_resp(mut r, ptp.RESP_GENERAL_ERROR, tx_id, [])
+                return
+            }
+            r.out_data_expected_total = .Some(hdr.length.to_u64())
+        }
+        if r.out_data_expected_total is .Some(exp) && r.out_data_buf.len() >= exp {
+            let mps = if r.faults.max_packet_size > 0u32 { r.faults.max_packet_size.to_u64() } else { 512u64 }
+            let needs_zlp = (exp % mps) == 0u64
+            if !needs_zlp {
+                let raw = std.mem.take(mut r.out_data_buf)
+                let saved = std.mem.take(mut r.expecting_out_data_op)
+                r.out_data_expected_total = .None
+                if move saved is .Some((sop, stx, sparams)) {
+                    finish_out_data_op(mut r, sop, stx, sparams.view_of(), raw.view_of())
+                }
+            }
+        }
+        return
+    }
+
+    if data.is_empty() { return }
+    r.rx_buf.push_bytes(data)
+    if r.rx_buf.len() < ptp.HEADER_SIZE { return }
+
+    let hdr = ptp.decode_header(r.rx_buf.view_of())?
+    if r.rx_buf.len() < hdr.length.to_u64() { return }
+
+    let cmd_bytes = std.mem.take(mut r.rx_buf)
+    if hdr.kind != ptp.CONTAINER_CMD {
+        queue_resp(mut r, ptp.RESP_GENERAL_ERROR, hdr.tx_id, [])
+        return
+    }
+
+    let param_count = (hdr.length.to_u64() - ptp.HEADER_SIZE) / 4u64
+    let params: Vec<u32> = Vec.with_capacity<u32>(param_count)
+    let cr = ptp.Reader { pos: ptp.HEADER_SIZE, len: hdr.length.to_u64() }
+    for _ in 0..param_count {
+        params.push(ptp.read_u32(cmd_bytes.view_of(), mut cr)?)
+    }
+
+    if r.faults.busy_next_cmd {
+        r.faults.busy_next_cmd = false
+        queue_resp(mut r, ptp.RESP_DEVICE_BUSY, hdr.tx_id, [])
+        return
+    }
+
+    dispatch_command(mut r, hdr.code, hdr.tx_id, params)
+}
+
+priv fn finish_out_data_op(mut r: Responder, op: u16, tx_id: u32, params: [u32], raw: [u8]) {
+    let payload = if raw.len() > ptp.HEADER_SIZE { raw[ptp.HEADER_SIZE .. raw.len()] } else { [] }
+    match op {
+        0x100Cu16 => { // OP_SEND_OBJECT_INFO
+            if r.faults.store_full {
+                queue_resp(mut r, ptp.RESP_STORE_FULL, tx_id, [])
+                return
+            }
+            let storage_id = if params.len() > 0u64 { params[0] } else { r.storages[0].storage_id }
+            let parent = if params.len() > 1u64 { params[1] } else { ptp.HANDLE_ROOT }
+            let parsed: Option<mtp.ObjectInfo> = try {
+                .Some(mtp.decode_object_info(0u32, payload)?)
+            } catch {
+                _ => .None
+            }
+            let .Some(info) = parsed else {
+                queue_resp(mut r, ptp.RESP_NO_VALID_OBJECT_INFO, tx_id, [])
+                return
+            }
+            let new_handle = r.next_handle
+            r.next_handle += 1u32
+            info.handle = new_handle
+            info.storage_id = storage_id
+            info.parent = parent
+            if info.format == ptp.FMT_ASSOCIATION {
+                r.objects.push(VirtualObject {
+                    info
+                    payload: .Bytes { data: [] }
+                })
+                queue_resp(mut r, ptp.RESP_OK, tx_id, [storage_id, parent, new_handle])
+            } else {
+                r.pending_upload = .Some(PendingUpload { handle: new_handle, storage_id, parent, info })
+                queue_resp(mut r, ptp.RESP_OK, tx_id, [storage_id, parent, new_handle])
+            }
+        }
+        0x100Du16 => { // OP_SEND_OBJECT
+            if r.faults.store_full {
+                r.pending_upload = .None
+                queue_resp(mut r, ptp.RESP_STORE_FULL, tx_id, [])
+                return
+            }
+            let .Some(pending) = std.mem.take(mut r.pending_upload) else {
+                queue_resp(mut r, ptp.RESP_NO_VALID_OBJECT_INFO, tx_id, [])
+                return
+            }
+            let info = move pending.info
+            info.size = payload.len()
+            r.objects.push(VirtualObject {
+                info
+                payload: .Bytes { data: payload.to_vec() }
+            })
+            queue_resp(mut r, ptp.RESP_OK, tx_id, [])
+        }
+        0x9804u16 => { // OP_SET_OBJECT_PROP_VALUE (Rename 0xDC07)
+            if params.len() < 2u64 {
+                queue_resp(mut r, ptp.RESP_INVALID_PARAMETER, tx_id, [])
+                return
+            }
+            let handle = params[0]
+            let prop = params[1].to_u16()
+            if prop != ptp.PROP_OBJECT_FILE_NAME {
+                queue_resp(mut r, ptp.RESP_OBJECT_PROP_NOT_SUPPORTED, tx_id, [])
+                return
+            }
+            let .Some(ix) = find_obj_idx(r, handle) else {
+                queue_resp(mut r, ptp.RESP_INVALID_OBJECT_HANDLE, tx_id, [])
+                return
+            }
+            let sr = ptp.Reader.new(payload)
+            let new_name = try { ptp.read_ptp_string(payload, mut sr)? } catch { _ => "" }
+            if new_name.is_empty() {
+                queue_resp(mut r, ptp.RESP_INVALID_PARAMETER, tx_id, [])
+                return
+            }
+            r.objects[ix].info.filename = new_name
+            queue_resp(mut r, ptp.RESP_OK, tx_id, [])
+        }
+        _ => queue_resp(mut r, ptp.RESP_OPERATION_NOT_SUPPORTED, tx_id, [])
+    }
+}
+
+priv fn dispatch_command(mut r: Responder, op: u16, tx_id: u32, move params: Vec<u32>) {
+    match op {
+        0x1001u16 => { // OP_GET_DEVICE_INFO
+            let dev = r.device.clone()
+            let bytes = mtp.encode_device_info(dev)
+            queue_data_and_resp(mut r, op, tx_id, bytes.view_of(), ptp.RESP_OK, [])
+        }
+        0x1002u16 => { // OP_OPEN_SESSION
+            if r.session_open {
+                queue_resp(mut r, ptp.RESP_SESSION_ALREADY_OPEN, tx_id, [])
+            } else {
+                r.session_open = true
+                queue_resp(mut r, ptp.RESP_OK, tx_id, [])
+            }
+        }
+        0x1003u16 => { // OP_CLOSE_SESSION
+            r.session_open = false
+            queue_resp(mut r, ptp.RESP_OK, tx_id, [])
+        }
+        0x1004u16 => { // OP_GET_STORAGE_IDS
+            let ids: Vec<u32> = []
+            for i in 0..r.storages.len() { ids.push(r.storages[i].storage_id) }
+            let out = std.bytes.Bytes.new()
+            ptp.write_u32_array(mut out, ids.view_of())
+            let raw = std.bytes.Bytes.into_vec(move out)
+            queue_data_and_resp(mut r, op, tx_id, raw.view_of(), ptp.RESP_OK, [])
+        }
+        0x1005u16 => { // OP_GET_STORAGE_INFO
+            let sid = if params.len() > 0u64 { params[0] } else { 0u32 }
+            for i in 0..r.storages.len() {
+                if r.storages[i].storage_id == sid {
+                    let bytes = mtp.encode_storage_info(r.storages[i].clone())
+                    queue_data_and_resp(mut r, op, tx_id, bytes.view_of(), ptp.RESP_OK, [])
+                    return
+                }
+            }
+            queue_resp(mut r, ptp.RESP_INVALID_STORAGE_ID, tx_id, [])
+        }
+        0x1007u16 => { // OP_GET_OBJECT_HANDLES
+            let sid = if params.len() > 0u64 { params[0] } else { 0xFFFFFFFFu32 }
+            let parent = if params.len() > 2u64 { params[2] } else { 0u32 }
+            let out_ids: Vec<u32> = []
+            for i in 0..r.objects.len() {
+                let o = r.objects[i].info
+                let sid_ok = sid == 0xFFFFFFFFu32 || o.storage_id == sid
+                let parent_ok = parent == 0u32 || o.parent == parent
+                if sid_ok && parent_ok {
+                    out_ids.push(o.handle)
+                }
+            }
+            let out = std.bytes.Bytes.new()
+            ptp.write_u32_array(mut out, out_ids.view_of())
+            let raw = std.bytes.Bytes.into_vec(move out)
+            queue_data_and_resp(mut r, op, tx_id, raw.view_of(), ptp.RESP_OK, [])
+        }
+        0x1008u16 => { // OP_GET_OBJECT_INFO
+            let handle = if params.len() > 0u64 { params[0] } else { 0u32 }
+            let .Some(ix) = find_obj_idx(r, handle) else {
+                queue_resp(mut r, ptp.RESP_INVALID_OBJECT_HANDLE, tx_id, [])
+                return
+            }
+            let bytes = mtp.encode_object_info(r.objects[ix].info.clone())
+            queue_data_and_resp(mut r, op, tx_id, bytes.view_of(), ptp.RESP_OK, [])
+        }
+        0x9803u16 => { // OP_GET_OBJECT_PROP_VALUE
+            if params.len() < 2u64 {
+                queue_resp(mut r, ptp.RESP_INVALID_PARAMETER, tx_id, [])
+                return
+            }
+            let handle = params[0]
+            let prop = params[1].to_u16()
+            let .Some(ix) = find_obj_idx(r, handle) else {
+                queue_resp(mut r, ptp.RESP_INVALID_OBJECT_HANDLE, tx_id, [])
+                return
+            }
+            if prop == ptp.PROP_OBJECT_SIZE {
+                let out = std.bytes.Bytes.with_capacity(8u64)
+                out.push_u64_le(r.objects[ix].info.size)
+                let raw = std.bytes.Bytes.into_vec(move out)
+                queue_data_and_resp(mut r, op, tx_id, raw.view_of(), ptp.RESP_OK, [])
+            } else {
+                queue_resp(mut r, ptp.RESP_OBJECT_PROP_NOT_SUPPORTED, tx_id, [])
+            }
+        }
+        0x9805u16 => { // OP_GET_OBJECT_PROP_LIST
+            if r.faults.disable_prop_list {
+                queue_resp(mut r, ptp.RESP_OPERATION_NOT_SUPPORTED, tx_id, [])
+                return
+            }
+            let parent = if params.len() > 0u64 { params[0] } else { 0u32 }
+            let out = std.bytes.Bytes.new()
+            let count: u32 = 0u32
+            let body = std.bytes.Bytes.new()
+            for i in 0..r.objects.len() {
+                let o = r.objects[i].info
+                if o.parent == parent {
+                    // Emit 7 standard properties per child
+                    push_prop_u32(mut body, o.handle, ptp.PROP_STORAGE_ID, o.storage_id)
+                    push_prop_u16(mut body, o.handle, ptp.PROP_OBJECT_FORMAT, o.format)
+                    push_prop_u64(mut body, o.handle, ptp.PROP_OBJECT_SIZE, o.size)
+                    push_prop_u32(mut body, o.handle, ptp.PROP_PARENT_OBJECT, o.parent)
+                    push_prop_str(mut body, o.handle, ptp.PROP_OBJECT_FILE_NAME, o.filename)
+                    push_prop_str(mut body, o.handle, ptp.PROP_DATE_CREATED, o.capture_date)
+                    push_prop_str(mut body, o.handle, ptp.PROP_DATE_MODIFIED, o.modified_date)
+                    count += 7u32
+                    if o.image_width > 0u32 {
+                        push_prop_u32(mut body, o.handle, ptp.PROP_WIDTH, o.image_width)
+                        push_prop_u32(mut body, o.handle, ptp.PROP_HEIGHT, o.image_height)
+                        count += 2u32
+                    }
+                    if o.duration_ms > 0u32 {
+                        push_prop_u32(mut body, o.handle, ptp.PROP_DURATION, o.duration_ms)
+                        count += 1u32
+                    }
+                }
+            }
+            out.push_u32_le(count)
+            out.push_bytes(body.view_of())
+            let raw = std.bytes.Bytes.into_vec(move out)
+            queue_data_and_resp(mut r, op, tx_id, raw.view_of(), ptp.RESP_OK, [])
+        }
+        0x100Au16 => { // OP_GET_THUMB
+            if r.faults.disable_thumbs {
+                queue_resp(mut r, ptp.RESP_NO_THUMBNAIL_PRESENT, tx_id, [])
+                return
+            }
+            let handle = if params.len() > 0u64 { params[0] } else { 0u32 }
+            let .Some(ix) = find_obj_idx(r, handle) else {
+                queue_resp(mut r, ptp.RESP_INVALID_OBJECT_HANDLE, tx_id, [])
+                return
+            }
+            if r.objects[ix].thumb is .Some(t) {
+                let copy = t.clone()
+                queue_data_and_resp(mut r, op, tx_id, copy.view_of(), ptp.RESP_OK, [])
+            } else {
+                queue_resp(mut r, ptp.RESP_NO_THUMBNAIL_PRESENT, tx_id, [])
+            }
+        }
+        0x1009u16 => { // OP_GET_OBJECT
+            let handle = if params.len() > 0u64 { params[0] } else { 0u32 }
+            let .Some(ix) = find_obj_idx(r, handle) else {
+                queue_resp(mut r, ptp.RESP_INVALID_OBJECT_HANDLE, tx_id, [])
+                return
+            }
+            match r.objects[ix].payload {
+                .Bytes { data } => {
+                    let copy = data.clone()
+                    queue_data_and_resp(mut r, op, tx_id, copy.view_of(), ptp.RESP_OK, [])
+                }
+                .LazyPattern { size, seed } => {
+                    // Stream lazily chunk-by-chunk (supports true 5 GiB 0xFFFFFFFF transfers with zero RAM bloat!)
+                    let mps = if r.faults.max_packet_size > 0u32 { r.faults.max_packet_size.to_u64() } else { 512u64 }
+                    let total_wire = ptp.HEADER_SIZE + size
+                    let wire_len: u32 = if total_wire >= ptp.SIZE_SENTINEL_32.to_u64() {
+                        ptp.SIZE_SENTINEL_32
+                    } else {
+                        total_wire.to_u32()
+                    }
+                    let hdr_b = std.bytes.Bytes.with_capacity(ptp.HEADER_SIZE)
+                    ptp.ContainerHeader.encode(ptp.ContainerHeader {
+                        length: wire_len
+                        kind: ptp.CONTAINER_DATA
+                        code: op
+                        tx_id
+                    }, mut hdr_b)
+                    r.tx_queue.push(std.bytes.Bytes.into_vec(move hdr_b))
+                    r.lazy_stream = .Some(LazyStream {
+                        tx_id
+                        offset: 0u64
+                        total_size: size
+                        seed
+                        needs_zlp: total_wire > 0u64 && (total_wire % mps) == 0u64
+                        zlp_sent: false
+                    })
+                }
+            }
+        }
+        0x101Bu16 | 0x95C1u16 => { // OP_GET_PARTIAL_OBJECT / OP_GET_PARTIAL_OBJECT_64
+            let handle = if params.len() > 0u64 { params[0] } else { 0u32 }
+            let (offset, max_len) = if op == ptp.OP_GET_PARTIAL_OBJECT_64 && params.len() >= 4u64 {
+                let off64 = params[1].to_u64() | (params[2].to_u64() << 32u64)
+                (off64, params[3].to_u64())
+            } else if params.len() >= 3u64 {
+                (params[1].to_u64(), params[2].to_u64())
+            } else {
+                queue_resp(mut r, ptp.RESP_INVALID_PARAMETER, tx_id, [])
+                return
+            }
+            let .Some(ix) = find_obj_idx(r, handle) else {
+                queue_resp(mut r, ptp.RESP_INVALID_OBJECT_HANDLE, tx_id, [])
+                return
+            }
+            let slice: Vec<u8> = match r.objects[ix].payload {
+                .Bytes { data } => {
+                    if offset >= data.len() { [] } else {
+                        let rem = data.len() - offset
+                        let n = if rem < max_len { rem } else { max_len }
+                        data.view_of()[offset .. offset + n].to_vec()
+                    }
+                }
+                .LazyPattern { size, seed } => {
+                    if offset >= size { [] } else {
+                        let rem = size - offset
+                        let n = if rem < max_len { rem } else { max_len }
+                        generate_pattern(offset, n, seed)
+                    }
+                }
+            }
+            let actual = slice.len().to_u32()
+            queue_data_and_resp(mut r, op, tx_id, slice.view_of(), ptp.RESP_OK, [actual])
+        }
+        0x100Bu16 => { // OP_DELETE_OBJECT
+            let handle = if params.len() > 0u64 { params[0] } else { 0u32 }
+            let .Some(ix) = find_obj_idx(r, handle) else {
+                queue_resp(mut r, ptp.RESP_INVALID_OBJECT_HANDLE, tx_id, [])
+                return
+            }
+            let _ = r.objects.try_remove(ix)
+            queue_resp(mut r, ptp.RESP_OK, tx_id, [])
+        }
+        0x100Cu16 | 0x100Du16 | 0x9804u16 => { // Expecting OUT data phase
+            r.expecting_out_data_op = .Some((op, tx_id, move params))
+            r.out_data_expected_total = .None
+            r.out_data_buf.clear()
+        }
+        _ => queue_resp(mut r, ptp.RESP_OPERATION_NOT_SUPPORTED, tx_id, [])
+    }
+}
+
+priv fn generate_pattern(offset: u64, len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let s = seed.to_u64()
+    for i in 0..len {
+        let pos = offset + i
+        out.push((((pos * 31u64) + s) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+priv fn push_prop_u16(mut out: std.bytes.Bytes, h: u32, prop: u16, v: u16) {
+    out.push_u32_le(h)
+    out.push_u16_le(prop)
+    out.push_u16_le(ptp.DT_UINT16)
+    out.push_u16_le(v)
+}
+
+priv fn push_prop_u32(mut out: std.bytes.Bytes, h: u32, prop: u16, v: u32) {
+    out.push_u32_le(h)
+    out.push_u16_le(prop)
+    out.push_u16_le(ptp.DT_UINT32)
+    out.push_u32_le(v)
+}
+
+priv fn push_prop_u64(mut out: std.bytes.Bytes, h: u32, prop: u16, v: u64) {
+    out.push_u32_le(h)
+    out.push_u16_le(prop)
+    out.push_u16_le(ptp.DT_UINT64)
+    out.push_u64_le(v)
+}
+
+priv fn push_prop_str(mut out: std.bytes.Bytes, h: u32, prop: u16, s: str) {
+    out.push_u32_le(h)
+    out.push_u16_le(prop)
+    out.push_u16_le(ptp.DT_STR)
+    ptp.write_ptp_string(mut out, s)
+}
+
+priv fn handle_bulk_in(mut r: Responder, max_len: u64) -> Result<Vec<u8>, ptp.PtpError> {
+    if r.disconnected { return .Err(ptp.PtpError.Disconnected) }
+    if r.faults.stall_next_read {
+        r.faults.stall_next_read = false
+        return .Err(ptp.PtpError.Stall)
+    }
+    if r.tx_head >= r.tx_queue.len() {
+        if r.lazy_stream is .Some(ls) {
+            if ls.offset < ls.total_size {
+                let rem = ls.total_size - ls.offset
+                let cap = if max_len > 65536u64 { 65536u64 } else { max_len }
+                let take = if rem < cap { rem } else { cap }
+                let chunk = generate_pattern(ls.offset, take, ls.seed)
+                let next_ls = ls
+                next_ls.offset += take
+                r.lazy_stream = .Some(next_ls)
+                if r.faults.disconnect_after_bytes is .Some(limit) {
+                    r.data_bytes_sent += take
+                    if r.data_bytes_sent >= limit {
+                        r.disconnected = true
+                        return .Err(ptp.PtpError.Disconnected)
+                    }
+                }
+                return .Ok(move chunk)
+            }
+            if ls.needs_zlp && !ls.zlp_sent {
+                let next_ls = ls
+                next_ls.zlp_sent = true
+                r.lazy_stream = .Some(next_ls)
+                let zlp: Vec<u8> = []
+                return .Ok(move zlp)
+            }
+            let done_tx = ls.tx_id
+            r.lazy_stream = .None
+            return .Ok(ptp.encode_response(ptp.RESP_OK, done_tx, []))
+        }
+        return .Err(ptp.PtpError.Timeout)
+    }
+    let pkt = r.tx_queue[r.tx_head].clone()
+    if pkt.len() <= max_len {
+        r.tx_head += 1u64
+        if r.tx_head == r.tx_queue.len() {
+            r.tx_queue.clear()
+            r.tx_head = 0u64
+        }
+        if r.faults.disconnect_after_bytes is .Some(limit) {
+            r.data_bytes_sent += pkt.len()
+            if r.data_bytes_sent >= limit {
+                r.disconnected = true
+                return .Err(ptp.PtpError.Disconnected)
+            }
+        }
+        return .Ok(move pkt)
+    }
+    // Slice front `max_len` bytes from head packet
+    let head = pkt.view_of()[0u64..max_len].to_vec()
+    let tail = pkt.view_of()[max_len .. pkt.len()].to_vec()
+    r.tx_queue[r.tx_head] = move tail
+    if r.faults.disconnect_after_bytes is .Some(limit) {
+        r.data_bytes_sent += head.len()
+        if r.data_bytes_sent >= limit {
+            r.disconnected = true
+            return .Err(ptp.PtpError.Disconnected)
+        }
+    }
+    .Ok(move head)
+}
+
+/// Blood `BulkPipe` layer backed by a thread-safe `Responder`.
+pub layer DemoPipe(move resp: std.sync.Shared<std.sync.Mutex<Responder>>): ptp.BulkPipe {
+    fn max_packet_out() -> u32 {
+        resp.with_mutex { r => r.faults.max_packet_size }
+    }
+    fn max_packet_in() -> u32 {
+        resp.with_mutex { r => r.faults.max_packet_size }
+    }
+    fn write_bulk(data: [u8], _timeout_ms: u32) -> u64 fails { ptp.PtpError } {
+        let res: Result<u64, ptp.PtpError> = resp.with_mutex { mut r =>
+            try {
+                handle_bulk_out(mut r, data)?
+                .Ok(data.len())
+            } catch {
+                e => .Err(e)
+            }
+        }
+        match move res {
+            .Ok(n) => n
+            .Err(e) => fail e
+        }
+    }
+    fn read_bulk(mut dst: [u8], _timeout_ms: u32) -> u64 fails { ptp.PtpError } {
+        let max_len = dst.len()
+        let res: Result<Vec<u8>, ptp.PtpError> = resp.with_mutex { mut r =>
+            handle_bulk_in(mut r, max_len)
+        }
+        let pkt = match move res {
+            .Ok(p) => move p
+            .Err(e) => fail e
+        }
+        for i in 0..pkt.len() {
+            dst[i] = pkt[i]
+        }
+        pkt.len()
+    }
+    fn clear_halt_in() fails { ptp.PtpError } {
+        resp.with_mutex { mut r => r.halt_clears += 1u64 }
+    }
+    fn clear_halt_out() fails { ptp.PtpError } {
+        resp.with_mutex { mut r => r.halt_clears += 1u64 }
+    }
+}

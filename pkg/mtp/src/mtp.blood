@@ -1,0 +1,4 @@
+namespace mtp
+
+/// Pure-Blood MTP 1.1 client library over `ptp.BulkPipe`.
+pub const MTP_VERSION: u32 = 110u32

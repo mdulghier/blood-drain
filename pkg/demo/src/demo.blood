@@ -1,0 +1,4 @@
+namespace demo
+
+/// Wire-level Virtual Android MTP responder and fault-injection lab.
+pub const DEMO_MODEL: str = "Pixel 10 Pro"

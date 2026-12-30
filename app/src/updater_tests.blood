@@ -1,0 +1,162 @@
+/// The updater against real bundles, keys and files, with the release feed on disk.
+namespace blood_drain
+
+test "only a higher version counts as newer" {
+    assert is_newer("1.0.10", "1.0.9") && is_newer("1.1", "1.0.99") && is_newer("2.0.0", "1.9.9")
+    assert !is_newer("1.0.9", "1.0.10") && !is_newer("1.0.9", "1.0.9") && !is_newer("1.0", "1.0.0")
+    assert !is_newer("", "1.0.0") && !is_newer("1.0.x", "1.0.0") && !is_newer("1.0.1-beta", "1.0.0")
+}
+
+test "only a program inside an app bundle can update itself" {
+    assert bundle_of("/Applications/Blood Drain.app/Contents/MacOS/BloodDrain") == .Some("/Applications/Blood Drain.app")
+    assert bundle_of("/Users/me/blood-drain/blood-drain").is_none()
+    assert bundle_of("/tmp/tool/Contents/MacOS/BloodDrain").is_none()
+}
+
+priv fn sh(script: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-euc", script.clone(), "sh"]
+    for i in 0..args.len() { cmd.args.push(args[i].clone()) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// An installed 1.0.1 and a feed offering `offered`, zipped and signed the way a release is.
+priv fn release_fixture(root: str, offered: str) -> AppHome needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    sh("""
+        cd "$1"
+        app() {
+            mkdir -p "$1/Contents/MacOS" "$1/Contents/Resources"
+            cp /usr/bin/true "$1/Contents/MacOS/BloodDrain"
+            cp public.pem "$1/Contents/Resources/update-public.pem"
+            plutil -create xml1 "$1/Contents/Info.plist"
+            plutil -insert CFBundleIdentifier -string com.blooddrain.test "$1/Contents/Info.plist"
+            plutil -insert CFBundleExecutable -string BloodDrain "$1/Contents/Info.plist"
+            plutil -insert CFBundleShortVersionString -string "$2" "$1/Contents/Info.plist"
+            codesign --force --sign - "$1" 2>/dev/null
+        }
+        /usr/bin/openssl ecparam -name prime256v1 -genkey -noout -out private.pem
+        /usr/bin/openssl ec -in private.pem -pubout -out public.pem 2>/dev/null
+        mkdir -p installed feed
+        app "installed/Blood Drain.app" 1.0.1
+        app "feed/Blood Drain.app" "$2"
+        ditto -c -k --keepParent "feed/Blood Drain.app" feed/app.zip
+        sum=$(/usr/bin/openssl dgst -sha256 -r feed/app.zip | cut -c1-64)
+        printf '{"version":"%s","url":"file://%s/feed/app.zip","sha256":"%s","min_macos":"15.0"}' "$2" "$1" "$$sum" > feed/latest.json
+        /usr/bin/openssl dgst -sha256 -sign private.pem -out feed/latest.json.sig feed/latest.json
+    """, [root.clone(), offered.clone()])?
+    AppHome {
+        bundle: std.path.join(root, "installed/Blood Drain.app")
+        version: "1.0.1"
+        feed: "file://${root}/feed/latest.json"
+        cache: std.path.join(root, "cache")
+    }
+}
+
+/// What a check ends in: the staged update, nothing newer, or why it was refused.
+priv fn attempt(home: AppHome, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<Option<StagedUpdate>, UpdateError> needs { std.sys.Fs, std.sys.Process } {
+    try {
+        match find_update(home, home.version, stop)? {
+            .Some(next) => .Ok(.Some(stage_update(home, next, stop)?))
+            .None => .Ok(.None)
+        }
+    } catch { e => .Err(e) }
+}
+
+@target(os: "macos")
+test "a signed release is staged beside the app, then swapped in with nothing left behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-drain-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let home = release_fixture(dir.path(), "1.0.2")?
+
+        let .Ok(.Some(staged)) = attempt(home, stop) else { assert false; return }
+        assert staged.version == "1.0.2"
+        assert plist_value(home.bundle, "CFBundleShortVersionString") == "1.0.1"
+        assert install_update(staged)
+        assert plist_value(home.bundle, "CFBundleShortVersionString") == "1.0.2"
+        sh("codesign --verify --deep --strict \"$1\"", [home.bundle.clone()])?
+        assert !std.sys.Fs.exists(staged.folder)?
+    }
+}
+
+/// Alters a signed release with `change`, and returns how the updater refused it.
+priv fn refusal(change: str) -> Option<UpdateError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.r#test.TempDir.with_prefix("blood-drain-update")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stop)
+    let home = release_fixture(dir.path(), "1.0.2")?
+    sh("cd \"$1\"; ${change}", [dir.path()])?
+    let got = attempt(home, stop)
+    // Whatever went wrong, the app is untouched and no staging folder stays behind.
+    assert plist_value(home.bundle, "CFBundleShortVersionString") == "1.0.1"
+    assert std.sys.Fs.list(std.path.join(dir.path(), "installed"))?.len() == 1u64
+    match move got { .Err(e) => .Some(e), .Ok(_) => .None }
+}
+
+@target(os: "macos")
+test "a feed or download that the release key did not sign is refused and leaves the app alone" {
+    provide { std.sys.Host } {
+        assert refusal("sed -i '' s/1.0.2/1.0.3/ feed/latest.json")? == .Some(.Untrusted)
+        let other_key = "/usr/bin/openssl ecparam -name prime256v1 -genkey -noout -out other.pem"
+        assert refusal("${other_key}; /usr/bin/openssl dgst -sha256 -sign other.pem -out feed/latest.json.sig feed/latest.json")? == .Some(.Untrusted)
+        assert refusal("echo more >> feed/app.zip")? == .Some(.Untrusted)
+        assert refusal("rm feed/latest.json.sig")? == .Some(.Unreachable)
+        assert refusal("rm feed/app.zip")? == .Some(.Unreachable)
+    }
+}
+
+@target(os: "macos")
+test "an older signed release is never installed, and a hand-replaced app is not overwritten" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-drain-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let home = release_fixture(dir.path(), "1.0.2")?
+        assert find_update(home, "1.0.2", stop)?.is_none()
+        assert find_update(home, "1.0.3", stop)?.is_none()
+
+        let .Ok(.Some(staged)) = attempt(home, stop) else { assert false; return }
+        sh("plutil -replace CFBundleShortVersionString -string 1.0.9 \"$1/Contents/Info.plist\"", [home.bundle.clone()])?
+        assert !install_update(staged)
+        assert plist_value(home.bundle, "CFBundleShortVersionString") == "1.0.9"
+    }
+}
+
+@target(os: "macos")
+test "a read-only location says so instead of failing silently" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-drain-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let home = release_fixture(dir.path(), "1.0.2")?
+        sh("chmod 555 \"$1/installed\"", [dir.path()])?
+        let got = attempt(home, stop)
+        sh("chmod 755 \"$1/installed\"", [dir.path()])?
+        assert got == .Err(.NotWritable)
+    }
+}
+
+priv fn offers(s: AppState, msg: Msg) -> bool {
+    for row in palette_rows(s) { if row.msg == msg { return true } }
+    false
+}
+
+test "restarting to update waits for a running copy, and builds without a feed offer nothing" {
+    let s = build_demo_snapshot("list")
+    assert !offers(s, .CheckForUpdates) && !offers(s, .RestartToUpdate)
+    apply_worker_event(mut s, .UpdateChanged { state: .Idle })
+    assert offers(s, .CheckForUpdates)
+    apply_worker_event(mut s, .UpdateChanged { state: .Ready { version: "1.0.2" } })
+    assert offers(s, .RestartToUpdate)
+    s.progress.active = true
+    tell(mut s, .RestartToUpdate)
+    assert !s.restarting && !offers(s, .RestartToUpdate)
+    s.progress.active = false
+    tell(mut s, .RestartToUpdate)
+    assert s.restarting
+}

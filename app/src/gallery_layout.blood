@@ -1,0 +1,230 @@
+/// Where every photo sits: justified rows, date groups, and the arithmetic that keyboard
+/// navigation, scrolling and lazy thumbnails share with the drawing code.
+namespace blood_drain
+
+pub const SIDEBAR_W: f32 = 224.0
+pub const INSPECTOR_W: f32 = 272.0
+pub const HEADER_H: f32 = 52.0
+pub const BAR_H: f32 = 54.0
+/// The content panel floats this far inside the window.
+pub const PANEL_INSET: f32 = 8.0
+
+priv const GRID_PAD: f32 = 20.0
+priv const GRID_GAP: f32 = 6.0
+priv const GRID_ROW: f32 = 172.0
+priv const HEADING_H: f32 = 46.0
+priv const LIST_ROW: f32 = 42.0
+priv const LIST_HEAD: f32 = 34.0
+/// Rows are declared this far beyond the viewport, so a fast flick lands on finished rows.
+priv const OVERSCAN: f32 = 900.0
+
+@derive(Copy, Eq, Show)
+pub enum FlowKind {
+    Heading { pub stamp: u64, pub count: u64 }
+    /// Items `from..to`, left to right.
+    Tiles { pub from: u64, pub to: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlowRow { pub y: f32, pub h: f32, pub kind: FlowKind }
+
+/// `x` and `w` hold one entry per item, in item order.
+pub struct Flow {
+    pub rows: Vec<FlowRow> = []
+    pub x: Vec<f32> = []
+    pub w: Vec<f32> = []
+    pub height: f32 = 0.0
+}
+
+pub fn content_width(win_w: f32, inspector: bool) -> f32 {
+    win_w - SIDEBAR_W - PANEL_INSET - (if inspector { INSPECTOR_W } else { 0.0 })
+}
+
+pub fn content_height(win_h: f32) -> f32 {
+    std.num.max<f32>(win_h - PANEL_INSET * 2.0 - HEADER_H - BAR_H, 80.0)
+}
+
+/// Width over height. Panoramas and tall screenshots are tamed so one file cannot own a row.
+pub fn tile_aspect(info: mtp.ObjectInfo) -> f32 {
+    if !info.is_image() && !info.is_video() { return 1.0 }
+    let raw = if info.image_width > 0u32 && info.image_height > 0u32 {
+        info.image_width.to_f32() / info.image_height.to_f32()
+    } else if info.thumb_width > 0u32 && info.thumb_height > 0u32 {
+        info.thumb_width.to_f32() / info.thumb_height.to_f32()
+    } else {
+        1.333
+    }
+    std.num.clamp<f32>(raw, 0.62, 1.9)
+}
+
+pub fn item_stamp(it: CatalogItem) -> str {
+    if !it.info.capture_date.is_empty() { it.info.capture_date.clone() } else { it.info.modified_date.clone() }
+}
+
+/// `YYYYMMDD` as a number, or 0 when the phone reported no usable date.
+pub fn day_stamp(raw: str) -> u64 {
+    if raw.len() < 8u64 { return 0u64 }
+    let stamp = 0u64
+    for i in 0..8u64 {
+        if !std.text.is_ascii_digit(raw.byte(i)) { return 0u64 }
+        stamp = stamp * 10u64 + (raw.byte(i) - '0').to_u64()
+    }
+    let month = stamp / 100u64 % 100u64
+    let day = stamp % 100u64
+    if month == 0u64 || month > 12u64 || day == 0u64 || day > 31u64 { 0u64 } else { stamp }
+}
+
+priv const FOLDERS: u64 = 1u64
+
+priv fn group_of(it: CatalogItem, by_day: bool) -> u64 {
+    if it.info.is_folder() { return FOLDERS }
+    let day = if !it.info.capture_date.is_empty() { day_stamp(it.info.capture_date) } else { day_stamp(it.info.modified_date) }
+    if by_day { day } else { day / 100u64 * 100u64 }
+}
+
+/// Days read well when there is a day's worth of photos. A sparse roll grouped by day is mostly
+/// headings, so it falls back to months.
+priv fn groups_by_day(items: [CatalogItem]) -> bool {
+    let days = 0u64
+    let last = 0u64
+    for i in 0..items.len() {
+        let g = group_of(items[i], true)
+        if i == 0u64 || g != last { days += 1u64 }
+        last = g
+    }
+    items.len() >= days * 5u64
+}
+
+/// Lays `items` out in rows that fill `width` exactly. A last row that is short keeps the normal
+/// height instead of stretching.
+pub fn gallery_flow(items: [CatalogItem], width: f32, grouped: bool) -> Flow {
+    let flow = Flow {}
+    let by_day = grouped && groups_by_day(items)
+    let y = 0.0
+    let start = 0u64
+    while start < items.len() {
+        let stamp = if grouped { group_of(items[start], by_day) } else { 0u64 }
+        let end = if grouped { start + 1u64 } else { items.len() }
+        while end < items.len() && group_of(items[end], by_day) == stamp { end += 1u64 }
+        if grouped {
+            flow.rows.push(FlowRow { y, h: HEADING_H, kind: .Heading { stamp, count: end - start } })
+            y += HEADING_H
+        }
+        let from = start
+        while from < end {
+            let to = from
+            let sum = 0.0
+            let h = GRID_ROW
+            while to < end {
+                sum += tile_aspect(items[to].info)
+                to += 1u64
+                let gaps = GRID_GAP * (to - from - 1u64).to_f32()
+                h = (width - gaps) / sum
+                if h <= GRID_ROW { break }
+            }
+            h = std.num.min<f32>(h, GRID_ROW)
+            let x = 0.0
+            for i in from..to {
+                let w = h * tile_aspect(items[i].info)
+                flow.x.push(x)
+                flow.w.push(w)
+                x += w + GRID_GAP
+            }
+            flow.rows.push(FlowRow { y, h, kind: .Tiles { from, to } })
+            y += h + GRID_GAP
+            from = to
+        }
+        start = end
+    }
+    flow.height = y
+    flow
+}
+
+/// The item one row above or below `ix` whose middle is closest to it.
+pub fn Flow.step_row(f: Flow, ix: u64, down: bool) -> u64 {
+    if ix >= f.x.len() { return ix }
+    let mid = f.x[ix] + f.w[ix] * 0.5
+    let here: Option<u64> = .None
+    for r in 0..f.rows.len() {
+        if f.rows[r].kind is .Tiles { from, to } && ix >= from && ix < to { here = .Some(r) }
+    }
+    let .Some(row) = here else { return ix }
+    let r = row
+    while (down && r + 1u64 < f.rows.len()) || (!down && r > 0u64) {
+        r = if down { r + 1u64 } else { r - 1u64 }
+        if f.rows[r].kind is .Tiles { from, to } {
+            let best = from
+            let gap = std.f32.INFINITY
+            for i in from..to {
+                let d = std.f32.abs(f.x[i] + f.w[i] * 0.5 - mid)
+                if d < gap { gap = d; best = i }
+            }
+            return best
+        }
+    }
+    ix
+}
+
+/// Top and height of the row that holds item `ix`.
+pub fn Flow.row_span(f: Flow, ix: u64) -> Option<(f32, f32)> {
+    for r in 0..f.rows.len() {
+        if f.rows[r].kind is .Tiles { from, to } && ix >= from && ix < to {
+            // Bring a group's heading along with its first row.
+            let headed = r > 0u64 && f.rows[r - 1u64].kind is .Heading { .. }
+            let top = if headed { f.rows[r - 1u64].y } else { f.rows[r].y }
+            return .Some((top, f.rows[r].y + f.rows[r].h - top))
+        }
+    }
+    .None
+}
+
+// Dates people read
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+priv fn civil(stamp: u64) -> Option<std.time.Date> {
+    let y = stamp / 10000u64
+    let m = stamp / 100u64 % 100u64
+    let d = stamp % 100u64
+    if y < 1970u64 || m == 0u64 || m > 12u64 || d == 0u64 { return .None }
+    try { .Some(std.time.parse_date("${y}-${pad2(m)}-${pad2(d)}")?) } catch { _ => .None }
+}
+
+priv fn pad2(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
+
+priv fn days_ago(stamp: u64, today: u64) -> Option<i64> {
+    let .Some(a) = civil(stamp) else { return .None }
+    let .Some(b) = civil(today) else { return .None }
+    .Some(std.time.days_from_civil(b) - std.time.days_from_civil(a))
+}
+
+/// "Today", "Yesterday", "Friday", then "26 December", with the year once it is not this one.
+pub fn day_title(stamp: u64, today: u64) -> str {
+    let ago = days_ago(stamp, today)
+    if ago is .Some(n) {
+        if n == 0i64 { return "Today" }
+        if n == 1i64 { return "Yesterday" }
+    }
+    let month = MONTHS[stamp / 100u64 % 100u64 - 1u64].clone()
+    let day = stamp % 100u64
+    if stamp / 10000u64 == today / 10000u64 { "${day} ${month}" } else { "${day} ${month} ${stamp / 10000u64}" }
+}
+
+pub fn group_title(stamp: u64, today: u64) -> str {
+    if stamp == FOLDERS { return "Folders" }
+    if stamp == 0u64 { return "No date" }
+    if stamp % 100u64 != 0u64 { return day_title(stamp, today) }
+    let month = MONTHS[stamp / 100u64 % 100u64 - 1u64].clone()
+    if stamp / 10000u64 == today / 10000u64 { month } else { "${month} ${stamp / 10000u64}" }
+}
+
+/// "Today, 09:14" for lists and the inspector.
+pub fn friendly_date(raw: str, today: u64) -> str {
+    let stamp = day_stamp(raw)
+    if stamp == 0u64 { return "—" }
+    let title = day_title(stamp, today)
+    if raw.len() < 13u64 || raw.byte(8u64) != 'T' { return title }
+    let hh: view str = raw[9u64..11u64]
+    let mm: view str = raw[11u64..13u64]
+    "${title}, ${hh.to_owned()}:${mm.to_owned()}"
+}

@@ -1,0 +1,12 @@
+/// Blood Drain workspace: pure-Blood macOS Android USB (MTP) file transfer app.
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "pkg/ptp",
+        "pkg/usb",
+        "pkg/mtp",
+        "pkg/demo",
+        "pkg/transfer",
+        "app",
+    ]
+}

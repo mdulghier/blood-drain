@@ -1,0 +1,359 @@
+/// MTP/PTP 1.1 dataset structures and binary codecs.
+namespace mtp
+
+/// Decoded PTP/MTP `DeviceInfo` dataset (`OP_GET_DEVICE_INFO`).
+@derive(Eq, Show)
+pub struct DeviceInfo {
+    pub standard_version: u16 = 100u16
+    pub vendor_ext_id: u32 = 6u32
+    pub vendor_ext_version: u16 = 100u16
+    pub vendor_ext_desc: str = ""
+    pub functional_mode: u16 = 0u16
+    pub ops_supported: Vec<u16> = []
+    pub events_supported: Vec<u16> = []
+    pub device_props_supported: Vec<u16> = []
+    pub capture_formats: Vec<u16> = []
+    pub image_formats: Vec<u16> = []
+    pub manufacturer: str = ""
+    pub model: str = ""
+    pub device_version: str = ""
+    pub serial_number: str = ""
+}
+
+pub fn DeviceInfo.supports_op(info: DeviceInfo, op: u16) -> bool {
+    for i in 0..info.ops_supported.len() {
+        if info.ops_supported[i] == op { return true }
+    }
+    false
+}
+
+/// Decoded PTP/MTP `StorageInfo` dataset (`OP_GET_STORAGE_INFO`).
+@derive(Eq, Show)
+pub struct StorageInfo {
+    pub storage_id: u32 = 0u32
+    pub storage_type: u16 = 3u16
+    pub filesystem_type: u16 = 2u16
+    pub access_capability: u16 = 0u16
+    pub max_capacity: u64 = 0u64
+    pub free_space_bytes: u64 = 0u64
+    pub free_space_objects: u32 = 0u32
+    pub description: str = ""
+    pub volume_label: str = ""
+}
+
+pub fn StorageInfo.used_bytes(s: StorageInfo) -> u64 {
+    if s.max_capacity >= s.free_space_bytes {
+        s.max_capacity - s.free_space_bytes
+    } else {
+        0u64
+    }
+}
+
+pub fn StorageInfo.display_name(s: StorageInfo) -> str {
+    if !s.description.is_empty() { return s.description.clone() }
+    if !s.volume_label.is_empty() { return s.volume_label.clone() }
+    "Storage 0x${s.storage_id}"
+}
+
+/// Decoded MTP object metadata (from `GetObjectInfo` or `GetObjectPropList` + 64-bit size).
+@derive(Eq, Show)
+pub struct ObjectInfo {
+    pub handle: u32 = 0u32
+    pub storage_id: u32 = 0u32
+    pub format: u16 = 0x3000u16
+    pub protection_status: u16 = 0u16
+    pub size: u64 = 0u64
+    /// True if the device reported the 32-bit 0xFFFFFFFF sentinel and 64-bit ObjectSize (0xDC04)
+    /// could not be resolved; prevents treating 0xFFFFFFFF as an exact byte length.
+    pub size_unknown: bool = false
+    pub thumb_format: u16 = 0u16
+    pub thumb_size: u32 = 0u32
+    pub thumb_width: u32 = 0u32
+    pub thumb_height: u32 = 0u32
+    pub image_width: u32 = 0u32
+    pub image_height: u32 = 0u32
+    pub image_bit_depth: u32 = 0u32
+    pub parent: u32 = 0u32
+    pub assoc_type: u16 = 0u16
+    pub assoc_desc: u32 = 0u32
+    pub sequence_num: u32 = 0u32
+    pub filename: str = ""
+    pub capture_date: str = ""
+    pub modified_date: str = ""
+    pub keywords: str = ""
+    pub duration_ms: u32 = 0u32
+}
+
+pub fn ObjectInfo.is_folder(o: ObjectInfo) -> bool {
+    o.format == ptp.FMT_ASSOCIATION
+}
+
+pub fn ObjectInfo.is_image(o: ObjectInfo) -> bool {
+    ptp.is_image_format(o.format)
+}
+
+pub fn ObjectInfo.is_video(o: ObjectInfo) -> bool {
+    ptp.is_video_format(o.format)
+}
+
+pub fn ObjectInfo.is_audio(o: ObjectInfo) -> bool {
+    ptp.is_audio_format(o.format)
+}
+
+/// Returns YYYY/MM extracted from MTP timestamp (`YYYYMMDDTHHMMSS...`), or `"Unsorted"`.
+pub fn ObjectInfo.year_month(o: ObjectInfo) -> str {
+    let raw = if o.capture_date.len() >= 6u64 {
+        o.capture_date
+    } else if o.modified_date.len() >= 6u64 {
+        o.modified_date
+    } else {
+        return "Unsorted"
+    }
+    let ok = true
+    for i in 0..6u64 {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { ok = false }
+    }
+    if !ok { return "Unsorted" }
+    let year: view str = raw[0u64..4u64]
+    let month: view str = raw[4u64..6u64]
+    "${year.to_owned()}/${month.to_owned()}"
+}
+
+/// Decodes `DeviceInfo` binary dataset.
+pub fn decode_device_info(src: [u8]) -> DeviceInfo fails { ptp.PtpError } {
+    let r = ptp.Reader.new(src)
+    let standard_version = ptp.read_u16(src, mut r)?
+    let vendor_ext_id = ptp.read_u32(src, mut r)?
+    let vendor_ext_version = ptp.read_u16(src, mut r)?
+    let vendor_ext_desc = ptp.read_ptp_string(src, mut r)?
+    let functional_mode = ptp.read_u16(src, mut r)?
+    let ops_supported = ptp.read_u16_array(src, mut r, 1024u64)?
+    let events_supported = ptp.read_u16_array(src, mut r, 1024u64)?
+    let device_props_supported = ptp.read_u16_array(src, mut r, 1024u64)?
+    let capture_formats = ptp.read_u16_array(src, mut r, 1024u64)?
+    let image_formats = ptp.read_u16_array(src, mut r, 1024u64)?
+    let manufacturer = ptp.read_ptp_string(src, mut r)?
+    let model = ptp.read_ptp_string(src, mut r)?
+    let device_version = ptp.read_ptp_string(src, mut r)?
+    let serial_number = ptp.read_ptp_string(src, mut r)?
+    DeviceInfo {
+        standard_version
+        vendor_ext_id
+        vendor_ext_version
+        vendor_ext_desc
+        functional_mode
+        ops_supported
+        events_supported
+        device_props_supported
+        capture_formats
+        image_formats
+        manufacturer
+        model
+        device_version
+        serial_number
+    }
+}
+
+/// Encodes `DeviceInfo` binary dataset (used by tests and virtual responder).
+pub fn encode_device_info(info: DeviceInfo) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(info.standard_version)
+    out.push_u32_le(info.vendor_ext_id)
+    out.push_u16_le(info.vendor_ext_version)
+    ptp.write_ptp_string(mut out, info.vendor_ext_desc)
+    out.push_u16_le(info.functional_mode)
+    ptp.write_u16_array(mut out, info.ops_supported.view_of())
+    ptp.write_u16_array(mut out, info.events_supported.view_of())
+    ptp.write_u16_array(mut out, info.device_props_supported.view_of())
+    ptp.write_u16_array(mut out, info.capture_formats.view_of())
+    ptp.write_u16_array(mut out, info.image_formats.view_of())
+    ptp.write_ptp_string(mut out, info.manufacturer)
+    ptp.write_ptp_string(mut out, info.model)
+    ptp.write_ptp_string(mut out, info.device_version)
+    ptp.write_ptp_string(mut out, info.serial_number)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes `StorageInfo` binary dataset.
+pub fn decode_storage_info(storage_id: u32, src: [u8]) -> StorageInfo fails { ptp.PtpError } {
+    let r = ptp.Reader.new(src)
+    let storage_type = ptp.read_u16(src, mut r)?
+    let filesystem_type = ptp.read_u16(src, mut r)?
+    let access_capability = ptp.read_u16(src, mut r)?
+    let max_capacity = ptp.read_u64(src, mut r)?
+    let free_space_bytes = ptp.read_u64(src, mut r)?
+    let free_space_objects = ptp.read_u32(src, mut r)?
+    let description = ptp.read_ptp_string(src, mut r)?
+    let volume_label = ptp.read_ptp_string(src, mut r)?
+    StorageInfo {
+        storage_id
+        storage_type
+        filesystem_type
+        access_capability
+        max_capacity
+        free_space_bytes
+        free_space_objects
+        description
+        volume_label
+    }
+}
+
+/// Encodes `StorageInfo` binary dataset.
+pub fn encode_storage_info(s: StorageInfo) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(s.storage_type)
+    out.push_u16_le(s.filesystem_type)
+    out.push_u16_le(s.access_capability)
+    out.push_u64_le(s.max_capacity)
+    out.push_u64_le(s.free_space_bytes)
+    out.push_u32_le(s.free_space_objects)
+    ptp.write_ptp_string(mut out, s.description)
+    ptp.write_ptp_string(mut out, s.volume_label)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes `ObjectInfo` binary dataset. Sets `size` to `0xFFFFFFFF` if 32-bit sentinel; caller
+/// resolves true 64-bit `ObjectSize` (`0xDC04`) when `size == 0xFFFFFFFF`.
+pub fn decode_object_info(handle: u32, src: [u8]) -> ObjectInfo fails { ptp.PtpError } {
+    let r = ptp.Reader.new(src)
+    let storage_id = ptp.read_u32(src, mut r)?
+    let format = ptp.read_u16(src, mut r)?
+    let protection_status = ptp.read_u16(src, mut r)?
+    let size32 = ptp.read_u32(src, mut r)?
+    let thumb_format = ptp.read_u16(src, mut r)?
+    let thumb_size = ptp.read_u32(src, mut r)?
+    let thumb_width = ptp.read_u32(src, mut r)?
+    let thumb_height = ptp.read_u32(src, mut r)?
+    let image_width = ptp.read_u32(src, mut r)?
+    let image_height = ptp.read_u32(src, mut r)?
+    let image_bit_depth = ptp.read_u32(src, mut r)?
+    let parent = ptp.read_u32(src, mut r)?
+    let assoc_type = ptp.read_u16(src, mut r)?
+    let assoc_desc = ptp.read_u32(src, mut r)?
+    let sequence_num = ptp.read_u32(src, mut r)?
+    let filename = ptp.read_ptp_string(src, mut r)?
+    let capture_date = if r.remaining() > 0u64 { ptp.read_ptp_string(src, mut r)? } else { "" }
+    let modified_date = if r.remaining() > 0u64 { ptp.read_ptp_string(src, mut r)? } else { "" }
+    let keywords = if r.remaining() > 0u64 { ptp.read_ptp_string(src, mut r)? } else { "" }
+    ObjectInfo {
+        handle
+        storage_id
+        format
+        protection_status
+        size: size32.to_u64()
+        thumb_format
+        thumb_size
+        thumb_width
+        thumb_height
+        image_width
+        image_height
+        image_bit_depth
+        parent
+        assoc_type
+        assoc_desc
+        sequence_num
+        filename
+        capture_date
+        modified_date
+        keywords
+    }
+}
+
+/// Encodes `ObjectInfo` binary dataset for `SendObjectInfo` and virtual responder.
+pub fn encode_object_info(o: ObjectInfo) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let size32: u32 = if o.size >= ptp.SIZE_SENTINEL_32.to_u64() {
+        ptp.SIZE_SENTINEL_32
+    } else {
+        o.size.to_u32()
+    }
+    out.push_u32_le(o.storage_id)
+    out.push_u16_le(o.format)
+    out.push_u16_le(o.protection_status)
+    out.push_u32_le(size32)
+    out.push_u16_le(o.thumb_format)
+    out.push_u32_le(o.thumb_size)
+    out.push_u32_le(o.thumb_width)
+    out.push_u32_le(o.thumb_height)
+    out.push_u32_le(o.image_width)
+    out.push_u32_le(o.image_height)
+    out.push_u32_le(o.image_bit_depth)
+    out.push_u32_le(o.parent)
+    out.push_u16_le(o.assoc_type)
+    out.push_u32_le(o.assoc_desc)
+    out.push_u32_le(o.sequence_num)
+    ptp.write_ptp_string(mut out, o.filename)
+    ptp.write_ptp_string(mut out, o.capture_date)
+    ptp.write_ptp_string(mut out, o.modified_date)
+    ptp.write_ptp_string(mut out, o.keywords)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a `GetObjectPropList` (`0x9805`) binary response into a vector of `ObjectInfo`s.
+/// Safely skips unknown property data types without crashing on vendor extensions.
+pub fn decode_object_prop_list(src: [u8], default_storage: u32, default_parent: u32) -> Vec<ObjectInfo> fails { ptp.PtpError } {
+    let r = ptp.Reader.new(src)
+    let count = ptp.read_u32(src, mut r)?.to_u64()
+    if count > 500000u64 {
+        fail .Protocol { message: "ObjectPropList element count exceeds limit" }
+    }
+    let idx_by_handle: Map<u32, u64> = Map.new()
+    let items: Vec<ObjectInfo> = []
+    for _ in 0..count {
+        let handle = ptp.read_u32(src, mut r)?
+        let prop = ptp.read_u16(src, mut r)?
+        let dtype = ptp.read_u16(src, mut r)?
+
+        let ix: u64 = if idx_by_handle.lookup(handle) is .Some(found) {
+            found
+        } else {
+            let next = items.len()
+            idx_by_handle.insert(handle, next)
+            items.push(ObjectInfo {
+                handle
+                storage_id: default_storage
+                parent: default_parent
+            })
+            next
+        }
+
+        match dtype {
+            0x0002u16 | 0x0001u16 => {
+                let _ = ptp.read_u8(src, mut r)?
+            }
+            0x0004u16 | 0x0003u16 => {
+                let v = ptp.read_u16(src, mut r)?
+                if prop == ptp.PROP_OBJECT_FORMAT { items[ix].format = v }
+                else if prop == ptp.PROP_PROTECTION_STATUS { items[ix].protection_status = v }
+            }
+            0x0006u16 | 0x0005u16 => {
+                let v = ptp.read_u32(src, mut r)?
+                if prop == ptp.PROP_STORAGE_ID { items[ix].storage_id = v }
+                else if prop == ptp.PROP_PARENT_OBJECT { items[ix].parent = v }
+                else if prop == ptp.PROP_WIDTH { items[ix].image_width = v }
+                else if prop == ptp.PROP_HEIGHT { items[ix].image_height = v }
+                else if prop == ptp.PROP_DURATION { items[ix].duration_ms = v }
+            }
+            0x0008u16 | 0x0007u16 => {
+                let v = ptp.read_u64(src, mut r)?
+                if prop == ptp.PROP_OBJECT_SIZE { items[ix].size = v }
+            }
+            0x000Au16 | 0x0009u16 => {
+                ptp.skip_bytes(src, mut r, 16u64)?
+            }
+            0xFFFFu16 => {
+                let s = ptp.read_ptp_string(src, mut r)?
+                if prop == ptp.PROP_OBJECT_FILE_NAME { items[ix].filename = s }
+                else if prop == ptp.PROP_DATE_CREATED { items[ix].capture_date = s }
+                else if prop == ptp.PROP_DATE_MODIFIED { items[ix].modified_date = s }
+                else if prop == ptp.PROP_NAME && items[ix].filename.is_empty() { items[ix].filename = s }
+            }
+            _ => {
+                // Unknown or array datatype — bail out cleanly so caller falls back to GetObjectInfo.
+                fail .Protocol { message: "unsupported MTP property data type 0x${dtype}" }
+            }
+        }
+    }
+    items
+}

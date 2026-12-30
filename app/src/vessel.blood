@@ -1,0 +1,160 @@
+/// The phone drawn as a glass of liquid, and the live throughput trace.
+///
+/// In the sidebar the level is how full the phone is. In the Drain sheet it is how much is left
+/// to copy, so the glass empties as the files land on the Mac.
+namespace blood_drain
+
+priv fn stroke(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+}
+
+/// Height of the liquid's surface at `x`: two waves that never line up, flattened near the
+/// bottom and the brim so an empty glass is empty and a full one does not spill.
+priv fn surface_y(x: f32, w: f32, h: f32, level: f32, phase: f32) -> f32 {
+    let calm = ui.clamp01(std.num.min<f32>(level, 1.0 - level) * 14.0)
+    let swell = std.num.min<f32>(w * 0.030, 5.0) * calm
+    let t = x / w * 6.283185
+    h * (1.0 - level) + swell * (0.65 * std.f32.sin(t + phase) + 0.35 * std.f32.sin(t * 2.0 - phase * 2.0))
+}
+
+// Triangles that share an edge must not feather it, or the backdrop shows through as a hairline.
+priv const SEAMLESS: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+priv const SMOOTH_TOP: u32 = ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+
+/// One body of liquid as a strip of quads shaded from `top` to `low`: 32 of a canvas's 128 triangles.
+priv fn liquid(mut c: ui.canvas.Ctx, w: f32, h: f32, level: f32, phase: f32, top: ui.Color, low: ui.Color) {
+    let x0 = 0.0
+    let y0 = surface_y(0.0, w, h, level, phase)
+    for i in 1u64..17u64 {
+        let x1 = w * i.to_f32() / 16.0
+        let y1 = surface_y(x1, w, h, level, phase)
+        let a = ui.canvas.Pt.new(x0, y0)
+        let b = ui.canvas.Pt.new(x1, y1)
+        let d = ui.canvas.Pt.new(x0, h)
+        let e = ui.canvas.Pt.new(x1, h)
+        c.tri(a, b, d, top, top, low, SMOOTH_TOP)
+        c.tri(d, b, e, low, top, low, SEAMLESS)
+        x0 = x1
+        y0 = y1
+    }
+}
+
+/// `level` runs from 0 to 1. A `moving` surface follows the frame clock.
+priv fn draw_vessel(mut v: ui.View<Msg>, key: str, w: f32, h: f32, level: f32, moving: bool, tint: Option<ui.Color>, p: Palette, surface: ui.Color) {
+    let small = w < 60.0
+    let radius = w * (if small { 0.24 } else { 0.17 })
+    let bezel = if small { 2.0 } else { 5.0 }
+    let shell = v.style(ui.Style {
+        bg: .Some(p.tint(surface, if p.dark { 0.13 } else { 0.10 }))
+        radius
+        pad: ui.Insets.all(bezel)
+        shadow_blur: if small { 0.0 } else { 26.0 }
+        shadow_dy: if small { 0.0 } else { 12.0 }
+        shadow_alpha: if small { 0.0 } else if p.dark { 0.40 } else { 0.14 }
+    })
+    let glass = v.style(ui.Style {
+        bg: .Some(if p.dark { p.tint(p.base, 0.02) } else { hex(0xFAFAFBu32) })
+        radius: radius - bezel
+        clip_children: true
+    })
+    let iw = w - bezel * 2.0
+    let ih = h - bezel * 2.0
+    let side = v.style(ui.Style { bg: .Some(p.tint(surface, if p.dark { 0.19 } else { 0.16 })), radius: 1.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h } }) { mut v =>
+        v.col("body", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
+            v.stack("glass", ui.Box { w: .Fill, h: .Fill, style: glass }) { mut v =>
+                let amount = ui.clamp01(level)
+                if amount > 0.004 {
+                    let top = match tint { .Some(c) => c, .None => p.liquid_top }
+                    let low = match tint { .Some(c) => ui.Color.over_srgb(c, hex(0x000000u32), 0.42), .None => p.liquid_low }
+                    v.canvas("liquid", ui.Size { w: iw, h: ih }) { mut c, _ =>
+                        // One turn every 3.1 s. The wrap lands on a whole turn, so it never jumps.
+                        let phase = if moving { (c.t_ns / 1000000u64 % 3142u64).to_f32() / 500.0 } else { 0.9 }
+                        if !small {
+                            // A paler wave behind the first gives the liquid some depth.
+                            liquid(mut c, iw, ih, std.num.min<f32>(amount + 0.012, 1.0), phase + 2.2, top.with_alpha(0.34), low.with_alpha(0.34))
+                        }
+                        liquid(mut c, iw, ih, amount, phase, top, low)
+                    }
+                }
+                if !small {
+                    v.col("camera", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: w * 0.055 } }) { mut v =>
+                        dot(mut v, "lens", ui.Color.over_srgb(p.base, hex(0x000000u32), if p.dark { 0.5 } else { 0.86 }), w * 0.052)
+                    }
+                }
+            }
+        }
+        if !small {
+            // Power and volume, on the right edge like the phone they stand for.
+            v.col("buttons", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, gap: h * 0.035, pad: ui.Insets { top: h * 0.21 } }) { mut v =>
+                v.rect("power", ui.Box { w: .Fill, h: .Fixed { pt: h * 0.062 }, style: side })
+                v.rect("volume", ui.Box { w: .Fill, h: .Fixed { pt: h * 0.125 }, style: side })
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// The cable below the welcome phone. Light runs down it toward the Mac.
+priv fn draw_cable(mut v: ui.View<Msg>, key: str, w: f32, h: f32, live: bool, p: Palette) {
+    v.canvas(key, ui.Size { w, h }) { mut c, _ =>
+        let x = w * 0.5
+        let plug = p.tint(p.base, if p.dark { 0.24 } else { 0.30 })
+        c.line(ui.canvas.Pt.new(x, 5.0), ui.canvas.Pt.new(x, 17.0), stroke(11.0, plug))
+        let a = ui.canvas.Pt.new(x, 24.0)
+        let b = ui.canvas.Pt.new(x, h + 4.0)
+        c.line(a, b, stroke(3.5, p.tint(p.base, if p.dark { 0.15 } else { 0.18 })))
+        if live {
+            c.line(a, b, ui.canvas.StrokeStyle {
+                width: 3.5, ink: p.liquid_top, s1: 0.42, tail_feather_px: 70.0
+                caps: ui.CAP_ROUND, drift: .Slide { period_ns: 2200000000u64 }
+            })
+        }
+    }
+    v.decorative()
+}
+
+/// Recent throughput as a smooth trace. Two shaded trapezoids per sample keep the fill under the
+/// curve within one canvas's triangles.
+priv fn draw_throughput(mut v: ui.View<Msg>, key: str, samples: [f32], width: f32, height: f32, p: Palette) {
+    v.canvas(key, ui.Size { w: width, h: height }) { mut c, _ =>
+        let base = height - 1.0
+        let n = std.num.min<u64>(samples.len(), 28u64)
+        if n < 2u64 {
+            c.line(ui.canvas.Pt.new(1.0, base), ui.canvas.Pt.new(width - 1.0, base), stroke(1.5, p.accent_text.with_alpha(0.35)))
+            return
+        }
+        let start = samples.len() - n
+        let peak = 1.0
+        for i in start..samples.len() { peak = std.num.max<f32>(peak, samples[i]) }
+        let reach = base - 4.0
+        let step = (width - 6.0) / (n - 1u64).to_f32()
+        let left = ui.canvas.Pt.new(2.0, base - ui.clamp01(samples[start] / peak) * reach)
+        let shade = p.accent_text.with_alpha(0.20)
+        let clear = p.accent_text.with_alpha(0.0)
+        for i in 0..n {
+            let x = 2.0 + step * i.to_f32()
+            let y = base - ui.clamp01(samples[start + i] / peak) * reach
+            let ctrl = ui.canvas.Pt.new(x, y)
+            let right = ctrl
+            if i + 1u64 < n {
+                let next_y = base - ui.clamp01(samples[start + i + 1u64] / peak) * reach
+                right = ui.canvas.Pt.new(x + step * 0.5, (y + next_y) * 0.5)
+            }
+            let mid = ui.canvas.Pt.new((left.x + x * 2.0 + right.x) * 0.25, (left.y + y * 2.0 + right.y) * 0.25)
+            let pts: [ui.canvas.Pt; 3] = [left, mid, right]
+            for j in 0..2u64 {
+                let a = pts[j]
+                let b = pts[j + 1u64]
+                let lo = ui.canvas.Pt.new(a.x, base)
+                let hi = ui.canvas.Pt.new(b.x, base)
+                c.tri(a, b, lo, shade, shade, clear, SEAMLESS)
+                c.tri(lo, b, hi, clear, shade, clear, SEAMLESS)
+            }
+            c.quad_bezier(left, ctrl, right, stroke(1.6, p.accent_text))
+            left = right
+        }
+        c.line(left, ui.canvas.Pt.new(left.x + 0.1, left.y), stroke(5.0, p.accent_text))
+    }
+    v.decorative()
+}

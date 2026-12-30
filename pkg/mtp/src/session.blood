@@ -1,0 +1,402 @@
+/// MTP 1.1 session management, capability negotiation, quirks fallback, and streaming I/O.
+namespace mtp
+
+/// Safety cap for single metadata responses (16 MiB).
+pub const MAX_META_BYTES: u64 = 16777216u64
+/// Safety cap for single thumbnail responses (4 MiB).
+pub const MAX_THUMB_BYTES: u64 = 4194304u64
+
+/// Negotiated device capabilities and firmware quirks learned during a session.
+@derive(Copy, Eq, Show)
+pub struct Quirks {
+    pub has_prop_list: bool = false
+    pub has_get_prop_value: bool = false
+    pub has_set_prop_value: bool = false
+    pub has_partial_object: bool = false
+    pub has_partial_object_64: bool = false
+    pub has_get_thumb: bool = true
+    pub prop_list_failed: bool = false
+}
+
+/// Active serialized MTP session over `ptp.BulkPipe`.
+pub struct Session {
+    pub session_id: u32 = 1u32
+    pub next_tx_id: u32 = 1u32
+    pub is_open: bool = false
+    pub info: DeviceInfo = DeviceInfo {}
+    pub quirks: Quirks = Quirks {}
+}
+
+priv fn alloc_tx(mut s: Session) -> u32 {
+    let tx = s.next_tx_id
+    s.next_tx_id = if tx == std.u32.MAX { 1u32 } else { tx + 1u32 }
+    tx
+}
+
+/// Negotiates device info, opens an MTP session (retrying cleanly if a stale session was left open),
+/// and initializes capability flags.
+pub fn Session.open() -> Session needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let s = Session {}
+
+    // GetDeviceInfo uses transaction ID 0 before session open per PTP 1.1 §10.2.1.
+    let (dev_bytes, _) = ptp.trans_recv_data(ptp.OP_GET_DEVICE_INFO, 0u32, [], MAX_META_BYTES)?
+    s.info = decode_device_info(dev_bytes.view_of())?
+    s.quirks = Quirks {
+        has_prop_list: s.info.supports_op(ptp.OP_GET_OBJECT_PROP_LIST)
+        has_get_prop_value: s.info.supports_op(ptp.OP_GET_OBJECT_PROP_VALUE)
+        has_set_prop_value: s.info.supports_op(ptp.OP_SET_OBJECT_PROP_VALUE)
+        has_partial_object: s.info.supports_op(ptp.OP_GET_PARTIAL_OBJECT)
+        has_partial_object_64: s.info.supports_op(ptp.OP_GET_PARTIAL_OBJECT_64)
+        has_get_thumb: s.info.supports_op(ptp.OP_GET_THUMB)
+        prop_list_failed: false
+    }
+
+    // OpenSession uses transaction ID 0 with parameter SessionID = 1.
+    let opened = try {
+        let _ = ptp.trans_no_data(ptp.OP_OPEN_SESSION, 0u32, [1u32])?
+        true
+    } catch {
+        ptp.PtpError.Response { code: 0x201Eu16, .. } => {
+            // SessionAlreadyOpen — close stale session and re-open cleanly.
+            let _ = try { ptp.trans_no_data(ptp.OP_CLOSE_SESSION, 1u32, [])? } catch { _ => ptp.Response { code: ptp.RESP_OK, tx_id: 1u32, params: [] } }
+            let _ = ptp.trans_no_data(ptp.OP_OPEN_SESSION, 0u32, [1u32])?
+            true
+        }
+        _ => ?
+    }
+    s.is_open = opened
+    s.session_id = 1u32
+    s.next_tx_id = 1u32
+    s
+}
+
+/// Closes the MTP session cleanly (ignoring transport errors during teardown).
+pub fn Session.close(mut s: Session) needs { ptp.BulkPipe } {
+    if !s.is_open { return }
+    let tx = alloc_tx(mut s)
+    let _ = try { ptp.trans_no_data(ptp.OP_CLOSE_SESSION, tx, [])? } catch { _ => ptp.Response { code: ptp.RESP_OK, tx_id: tx, params: [] } }
+    s.is_open = false
+}
+
+/// Fast non-blocking-friendly MTP session close for app shutdown (250 ms timeout cap so quitting
+/// NEVER beach-balls if the phone was unplugged or screen-locked).
+pub fn Session.close_fast(mut s: Session) needs { ptp.BulkPipe } {
+    if !s.is_open { return }
+    let tx = alloc_tx(mut s)
+    let pkt = ptp.encode_command(ptp.OP_CLOSE_SESSION, tx, [])
+    let _ = try { ptp.write_all_bulk(pkt.view_of(), 250u32, true)? } catch { _ => () }
+    let rx: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let _ = try { let _ = ptp.BulkPipe.read_bulk(mut rx.slice_mut(0u64, 64u64), 250u32)? } catch { _ => () }
+    s.is_open = false
+}
+
+/// Returns all available MTP StorageIDs on the device.
+pub fn Session.get_storage_ids(mut s: Session) -> Vec<u32> needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let tx = alloc_tx(mut s)
+    let (raw, _) = ptp.trans_recv_data(ptp.OP_GET_STORAGE_IDS, tx, [], MAX_META_BYTES)?
+    let r = ptp.Reader.new(raw.view_of())
+    ptp.read_u32_array(raw.view_of(), mut r, 128u64)?
+}
+
+/// Fetches detailed `StorageInfo` for a single StorageID.
+pub fn Session.get_storage_info(mut s: Session, storage_id: u32) -> StorageInfo needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let tx = alloc_tx(mut s)
+    let (raw, _) = ptp.trans_recv_data(ptp.OP_GET_STORAGE_INFO, tx, [storage_id], MAX_META_BYTES)?
+    decode_storage_info(storage_id, raw.view_of())?
+}
+
+/// Enumerates all mounted storages and their `StorageInfo`.
+pub fn Session.get_storages(mut s: Session) -> Vec<StorageInfo> needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let ids = s.get_storage_ids()?
+    let out: Vec<StorageInfo> = Vec.with_capacity<StorageInfo>(ids.len())
+    for i in 0..ids.len() {
+        let info: Option<StorageInfo> = try {
+            .Some(s.get_storage_info(ids[i])?)
+        } catch {
+            ptp.PtpError.Response { code: 0x2013u16, .. } => .None // StoreNotAvailable (e.g. unmounted SD)
+            _ => ?
+        }
+        if info is .Some(st) {
+            out.push(st)
+        }
+    }
+    out
+}
+
+/// Returns child object handles for `(storage_id, parent)`. Pass `ptp.HANDLE_ROOT` (`0xFFFFFFFF`)
+/// for the root directory of a storage.
+pub fn Session.get_object_handles(mut s: Session, storage_id: u32, parent: u32) -> Vec<u32> needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let tx = alloc_tx(mut s)
+    let (raw, _) = ptp.trans_recv_data(
+        ptp.OP_GET_OBJECT_HANDLES,
+        tx,
+        [storage_id, ptp.HANDLE_ALL, parent],
+        MAX_META_BYTES,
+    )?
+    let r = ptp.Reader.new(raw.view_of())
+    ptp.read_u32_array(raw.view_of(), mut r, 250000u64)?
+}
+
+/// Fetches the true 64-bit `ObjectSize` (`0xDC04`) property for files >= 4 GiB.
+pub fn Session.get_object_size_64(mut s: Session, handle: u32) -> u64 needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let tx = alloc_tx(mut s)
+    let (raw, _) = ptp.trans_recv_data(
+        ptp.OP_GET_OBJECT_PROP_VALUE,
+        tx,
+        [handle, ptp.PROP_OBJECT_SIZE.to_u32()],
+        64u64,
+    )?
+    let r = ptp.Reader.new(raw.view_of())
+    ptp.read_u64(raw.view_of(), mut r)?
+}
+
+/// Fetches `ObjectInfo` for `handle`, automatically upgrading 32-bit `0xFFFFFFFF` sentinel sizes
+/// to their true 64-bit `ObjectSize` (`0xDC04`).
+pub fn Session.get_object_info(mut s: Session, handle: u32) -> ObjectInfo needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let tx = alloc_tx(mut s)
+    let (raw, _) = ptp.trans_recv_data(ptp.OP_GET_OBJECT_INFO, tx, [handle], MAX_META_BYTES)?
+    let info = decode_object_info(handle, raw.view_of())?
+    if info.size == ptp.SIZE_SENTINEL_32.to_u64() {
+        let resolved: Option<u64> = if s.quirks.has_get_prop_value {
+            try {
+                .Some(s.get_object_size_64(handle)?)
+            } catch {
+                ptp.PtpError.Response { .. } => .None
+                _ => ?
+            }
+        } else {
+            .None
+        }
+        if resolved is .Some(sz) {
+            info.size = sz
+            info.size_unknown = false
+        } else {
+            info.size_unknown = true
+        }
+    }
+    info
+}
+
+/// Lists direct children of `(storage_id, parent)`.
+///
+/// Prefers `GetObjectHandles` + `GetObjectInfo` or bounded `GetObjectPropList` with automatic
+/// fallback when firmware rejects or mis-encodes `GetObjectPropList`, caching the quirk.
+pub fn Session.list_children(mut s: Session, storage_id: u32, parent: u32) -> Vec<ObjectInfo> needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    // GetObjectHandles is always bounded to one directory level (never whole-device recursive).
+    let handles = s.get_object_handles(storage_id, parent)?
+    let out: Vec<ObjectInfo> = Vec.with_capacity<ObjectInfo>(handles.len())
+
+    // Fast path: if device supports GetObjectPropList and we have many entries, try per-object or
+    // parent-scoped batch prop list; if firmware fails, remember quirk and use GetObjectInfo.
+    if s.quirks.has_prop_list && !s.quirks.prop_list_failed && handles.len() >= 12u64 && parent != ptp.HANDLE_ROOT {
+        let tx = alloc_tx(mut s)
+        let batch: Option<Vec<ObjectInfo>> = try {
+            // Param 1: ObjectHandle (parent folder), Param 2: Format (0=all), Param 3: PropCode (0xFFFFFFFF=all),
+            // Param 4: GroupCode (0), Param 5: Depth (1 = direct children only!)
+            let (raw, _) = ptp.trans_recv_data(
+                ptp.OP_GET_OBJECT_PROP_LIST,
+                tx,
+                [parent, 0u32, 0xFFFFFFFFu32, 0u32, 1u32],
+                MAX_META_BYTES,
+            )?
+            let parsed = decode_object_prop_list(raw.view_of(), storage_id, parent)?
+            .Some(move parsed)
+        } catch {
+            ptp.PtpError.Response { .. } => {
+                s.quirks.prop_list_failed = true
+                .None
+            }
+            ptp.PtpError.Protocol { .. } => {
+                s.quirks.prop_list_failed = true
+                .None
+            }
+            _ => ?
+        }
+        if move batch is .Some(parsed) {
+            // Filter out parent itself if firmware included depth 0 alongside depth 1.
+            let filtered: Vec<ObjectInfo> = Vec.with_capacity<ObjectInfo>(parsed.len())
+            for item in move parsed {
+                if item.handle != parent && !item.filename.is_empty() {
+                    filtered.push(move item)
+                }
+            }
+            if filtered.len() == handles.len() {
+                return filtered
+            }
+        }
+    }
+
+    for i in 0..handles.len() {
+        let h = handles[i]
+        let info: Option<ObjectInfo> = try {
+            .Some(s.get_object_info(h)?)
+        } catch {
+            ptp.PtpError.Response { code: 0x2009u16, .. } => .None // Handle vanished mid-listing
+            _ => ?
+        }
+        if move info is .Some(item) {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+/// Fetches the embedded thumbnail bytes (`OP_GET_THUMB`) for an object, or `.None` if absent.
+pub fn Session.get_thumb(mut s: Session, handle: u32) -> Option<Vec<u8>> needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    if !s.quirks.has_get_thumb { return .None }
+    let tx = alloc_tx(mut s)
+    try {
+        let (bytes, _) = ptp.trans_recv_data(ptp.OP_GET_THUMB, tx, [handle], MAX_THUMB_BYTES)?
+        if bytes.is_empty() { .None } else { .Some(move bytes) }
+    } catch {
+        ptp.PtpError.Response { code: 0x2010u16, .. } => .None // NoThumbnailPresent
+        ptp.PtpError.Response { code: 0x2005u16, .. } => {
+            s.quirks.has_get_thumb = false
+            .None
+        }
+        ptp.PtpError.Response { code: 0x2009u16, .. } => .None
+        _ => ?
+    }
+}
+
+/// Streams the full object contents from the Android device without buffering the file in RAM.
+/// Handles 4 GiB+ files cleanly via `known_size` and 0xFFFFFFFF container sentinel support.
+pub fn Session.download_object_stream(
+    mut s: Session,
+    handle: u32,
+    known_size: Option<u64>,
+    on_chunk: ([u8]) -> () fails E,
+) needs { ptp.BulkPipe } fails { ptp.PtpError, E } {
+    let tx = alloc_tx(mut s)
+    let _ = ptp.trans_recv_stream(ptp.OP_GET_OBJECT, tx, [handle], known_size, on_chunk)?
+}
+
+/// Reads a bounded byte range of an object (`GetPartialObject` or `GetPartialObject64`).
+/// Useful for resumable transfers on devices confirming partial-read support.
+pub fn Session.download_partial_object(
+    mut s: Session,
+    handle: u32,
+    offset: u64,
+    max_bytes: u32,
+) -> Vec<u8> needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let tx = alloc_tx(mut s)
+    if offset > std.u32.MAX.to_u64() {
+        if !s.quirks.has_partial_object_64 {
+            fail .Response { code: ptp.RESP_OPERATION_NOT_SUPPORTED, message: "GetPartialObject64 not supported" }
+        }
+        let lo = (offset & 0xFFFFFFFFu64).to_u32()
+        let hi = (offset >> 32u64).to_u32()
+        let (data, _) = ptp.trans_recv_data(
+            ptp.OP_GET_PARTIAL_OBJECT_64,
+            tx,
+            [handle, lo, hi, max_bytes],
+            max_bytes.to_u64() + 1024u64,
+        )?
+        return data
+    }
+    let (data, _) = ptp.trans_recv_data(
+        ptp.OP_GET_PARTIAL_OBJECT,
+        tx,
+        [handle, offset.to_u32(), max_bytes],
+        max_bytes.to_u64() + 1024u64,
+    )?
+    data
+}
+
+/// Creates a new folder under `(storage_id, parent)` and returns its new object handle.
+pub fn Session.create_folder(
+    mut s: Session,
+    storage_id: u32,
+    parent: u32,
+    name: str,
+) -> u32 needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let info = ObjectInfo {
+        storage_id
+        format: ptp.FMT_ASSOCIATION
+        parent
+        assoc_type: ptp.ASSOC_GENERIC_FOLDER
+        filename: name.clone()
+    }
+    let payload = encode_object_info(info)
+    let tx = alloc_tx(mut s)
+    let resp = ptp.trans_send_data(
+        ptp.OP_SEND_OBJECT_INFO,
+        tx,
+        [storage_id, parent],
+        payload.view_of(),
+    )?
+    if resp.params.len() >= 3u64 {
+        resp.params[2]
+    } else if resp.params.len() >= 1u64 {
+        resp.params[resp.params.len() - 1u64]
+    } else {
+        0u32
+    }
+}
+
+/// Uploads a file to `(storage_id, parent)` by sending `SendObjectInfo` followed by a streaming
+/// `SendObject`. Returns the newly allocated MTP object handle.
+pub fn Session.upload_object_stream(
+    mut s: Session,
+    storage_id: u32,
+    parent: u32,
+    filename: str,
+    format: u16,
+    total_size: u64,
+    read_next: (mut [u8]) -> u64 fails E,
+) -> u32 needs { ptp.BulkPipe } fails { ptp.PtpError, E } {
+    let info = ObjectInfo {
+        storage_id
+        format
+        size: total_size
+        parent
+        filename: filename.clone()
+    }
+    let meta = encode_object_info(info)
+    let tx1 = alloc_tx(mut s)
+    let info_resp = ptp.trans_send_data(
+        ptp.OP_SEND_OBJECT_INFO,
+        tx1,
+        [storage_id, parent],
+        meta.view_of(),
+    )?
+    let new_handle: u32 = if info_resp.params.len() >= 3u64 {
+        info_resp.params[2]
+    } else if info_resp.params.len() >= 1u64 {
+        info_resp.params[info_resp.params.len() - 1u64]
+    } else {
+        0u32
+    }
+    let tx2 = alloc_tx(mut s)
+    let _ = ptp.trans_send_stream(ptp.OP_SEND_OBJECT, tx2, [], total_size, read_next)?
+    new_handle
+}
+
+/// Renames an object in place via `SetObjectPropValue` (`PROP_OBJECT_FILE_NAME`, `0xDC07`).
+pub fn Session.rename_object(mut s: Session, handle: u32, new_name: str) needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let out = std.bytes.Bytes.new()
+    ptp.write_ptp_string(mut out, new_name)
+    let raw = std.bytes.Bytes.into_vec(move out)
+    let tx = alloc_tx(mut s)
+    let _ = ptp.trans_send_data(
+        ptp.OP_SET_OBJECT_PROP_VALUE,
+        tx,
+        [handle, ptp.PROP_OBJECT_FILE_NAME.to_u32()],
+        raw.view_of(),
+    )?
+}
+
+/// Deletes a single object from the device (`OP_DELETE_OBJECT`).
+///
+/// Hard-refuses reserved PTP handles (`0x00000000` and `0xFFFFFFFF`, which in PTP means
+/// "delete ALL objects on the device"!) so no bug can ever wipe a phone.
+pub fn Session.delete_object(mut s: Session, handle: u32) needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    if handle == 0u32 || handle == ptp.HANDLE_ROOT {
+        fail .Response {
+            code: ptp.RESP_INVALID_OBJECT_HANDLE
+            message: "Refused reserved MTP delete handle 0x${handle}"
+        }
+    }
+    let tx = alloc_tx(mut s)
+    let _ = ptp.trans_no_data(ptp.OP_DELETE_OBJECT, tx, [handle, 0u32])?
+}

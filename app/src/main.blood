@@ -1,0 +1,996 @@
+/// Blood Drain entry point: live macOS Metal desktop runner, native `ui.desktop` integrations,
+/// background USB/MTP worker orchestration, and Retina 2x headless Metal screenshot renderer.
+namespace blood_drain
+
+pub const WIN_W: f32 = 1140.0
+pub const WIN_H: f32 = 740.0
+pub const WIN_MIN_W: f32 = 920.0
+pub const WIN_MIN_H: f32 = 580.0
+
+/// Resolves default Mac destination (`~/Pictures/Blood Drain`), incremental backup folder
+/// (`~/Backups/Blood Drain`), and journal path.
+priv fn default_paths() -> (str, str, str) needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let dest = std.path.join(std.path.join(home, "Pictures"), "Blood Drain")
+    let backup = std.path.join(std.path.join(home, "Backups"), "Blood Drain")
+    let journal = std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "blood-drain/journal.json")
+    (dest, backup, journal)
+}
+
+/// Application executable entry (`blood build blood_drain.main -o blood-drain`).
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.sys.Threads.Live, usb.LibUsb, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+            run_cli()
+        }
+    }
+}
+
+priv fn run_cli() -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Clock, std.sys.Process,
+    usb.LibUsb, std.Unsafe, ui.WindowHost, ui.desktop.Host
+} {
+    let args = std.os.args()
+    let auto_demo = false
+    let render_path: Option<str> = .None
+    let render_screen = "grid"
+    let render_light = false
+    let render_w = WIN_W
+    let render_h = WIN_H
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--demo" {
+            auto_demo = true
+        } else if a == "--light" {
+            render_light = true
+        } else if a == "--headless-render" && i + 1u64 < args.len() {
+            render_path = .Some(args[i + 1u64].clone())
+            i += 1u64
+        } else if a == "--screen" && i + 1u64 < args.len() {
+            render_screen = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--size" && i + 1u64 < args.len() {
+            if parse_size(args[i + 1u64]) is .Some((w, h)) {
+                render_w = w
+                render_h = h
+            }
+            i += 1u64
+        } else if a == "--probe-usb" {
+            return run_usb_probe()
+        } else if a == "--help" || a == "-h" {
+            let _ = try {
+                std.sys.Stdio.write_out(std.bytes.of_str("Blood Drain — Pure-Blood macOS Android USB (MTP) File Transfer\n\nUsage:\n  blood-drain [--demo]\n  blood-drain --headless-render OUT.png [--screen NAME] [--size WxH] [--light]\n\nScreens: home charging busy grid new list browse inspector multi menu sort device palette find drain draining drained\n         backup transfer receipt unplugged delete rename faults empty loading update home-update\n").view_of())?
+            } catch { _ => () }
+            return 0u8
+        }
+        i += 1u64
+    }
+
+    if render_path is .Some(out_png) {
+        return run_headless_screenshot(out_png, render_screen, !render_light, render_w, render_h)
+    }
+
+    run_desktop_app(auto_demo)
+}
+
+/// Reads `1140x740`.
+priv fn parse_size(raw: str) -> Option<(f32, f32)> {
+    let cut = 0u64
+    for i in 0..raw.len() { if raw.byte(i) == 'x' { cut = i } }
+    if cut == 0u64 { return .None }
+    let w: view str = raw[0u64..cut]
+    let h: view str = raw[(cut + 1u64)..raw.len()]
+    let (wide, tall) = (whole_number(w), whole_number(h))
+    if wide < 200u64 || tall < 200u64 { return .None }
+    .Some((wide.to_f32(), tall.to_f32()))
+}
+
+priv fn whole_number(raw: str) -> u64 {
+    let n = 0u64
+    for i in 0..std.num.min<u64>(raw.len(), 5u64) {
+        if !std.text.is_ascii_digit(raw.byte(i)) { return 0u64 }
+        n = n * 10u64 + (raw.byte(i) - '0').to_u64()
+    }
+    n
+}
+
+/// Today in the Mac's time zone, as `YYYYMMDD`.
+priv fn today_stamp() -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let at = try { std.time.local(now)? } catch { _ => std.time.utc(now) }
+    day_stamp(std.time.format_date(at.date).replace("-", ""))
+}
+
+/// CLI diagnostic probe against real connected USB Android devices (prints every step).
+priv fn run_usb_probe() -> u8 needs { usb.LibUsb, std.Unsafe, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    std.sys.Stdio.eprintln("[probe] init_context...")
+    let ctx = usb.init_context()
+    let cands = usb.scan_candidates_fast(ctx)
+    std.sys.Stdio.eprintln("[probe] fast scan found ${cands.len()} candidate(s)")
+    for i in 0..cands.len() {
+        let d = cands[i].info
+        std.sys.Stdio.eprintln("[probe]  [${i}] vid=0x${d.vid} pid=0x${d.pid} bus=${d.bus} addr=${d.address} status=${d.status} iface=${d.iface_num} ep_in=0x${d.ep_in}(${d.max_packet_in}) ep_out=0x${d.ep_out}(${d.max_packet_out}) name='${d.display_name()}' speed=${d.speed.label()}")
+    }
+    let chosen: Option<u64> = .None
+    for i in 0..cands.len() {
+        if cands[i].info.status is .MtpReady { chosen = .Some(i); break }
+    }
+    // Unref any candidates we don't open
+    for i in 0..cands.len() {
+        let is_chosen = match chosen {
+            .Some(ci) => ci == i
+            .None => false
+        }
+        if !is_chosen && cands[i].dev_ptr != 0u64 {
+            usb.unref_candidate(cands[i].dev_ptr)
+        }
+    }
+    if chosen is .Some(ci) {
+        let target = cands[ci].info.clone()
+        let ptr = cands[ci].dev_ptr
+        std.sys.Stdio.eprintln("[probe] releasing idle ptpcamerad if present...")
+        let pkill = std.sys.command("/usr/bin/pkill")
+        pkill.args.push("-9")
+        pkill.args.push("-x")
+        pkill.args.push("ptpcamerad")
+        let _ = try { let _ = std.sys.Process.run(pkill)? } catch { _ => () }
+        std.sys.Clock.sleep(std.time.millis(150))
+        std.sys.Stdio.eprintln("[probe] opening MTP device ref...")
+        let opened: Result<usb.OpenUsbDevice, usb.UsbOpenError> = try {
+            .Ok(usb.open_device_ref(ptr, target)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move opened {
+            .Err(e) => std.sys.Stdio.eprintln("[probe] open_device_ref failed: ${e}")
+            .Ok(dev) => {
+                std.sys.Stdio.eprintln("[probe] open_device_ref OK! handle=${dev.handle}. Opening MTP session (with auto-recovery)...")
+                let pipe = dev.pipe
+                let sres: Result<mtp.Session, ptp.PtpError> = try {
+                    .Ok(open_usb_mtp_session(dev)?)
+                } catch {
+                    e => .Err(e)
+                }
+                provide { usb.UsbPipe(pipe) } {
+                    match move sres {
+                        .Err(e) => std.sys.Stdio.eprintln("[probe] Session.open failed: ${e}")
+                        .Ok(s) => {
+                            std.sys.Stdio.eprintln("[probe] Session.open OK! model='${s.info.model}' serial='${s.info.serial_number}' ops=${s.info.ops_supported.len()} prop_list=${s.quirks.has_prop_list}")
+                            let st_res: Result<Vec<mtp.StorageInfo>, ptp.PtpError> = try {
+                                .Ok(s.get_storages()?)
+                            } catch {
+                                e => .Err(e)
+                            }
+                            match move st_res {
+                                .Err(e) => std.sys.Stdio.eprintln("[probe] get_storages failed: ${e}")
+                                .Ok(sts) => {
+                                    std.sys.Stdio.eprintln("[probe] storages=${sts.len()}")
+                                    for j in 0..sts.len() {
+                                        std.sys.Stdio.eprintln("[probe]   storage[${j}] id=0x${sts[j].storage_id} '${sts[j].display_name()}' free=${transfer.format_bytes(sts[j].free_space_bytes)} / ${transfer.format_bytes(sts[j].max_capacity)}")
+                                    }
+                                    if !sts.is_empty() {
+                                        let r_res: Result<Vec<mtp.ObjectInfo>, ptp.PtpError> = try {
+                                            .Ok(s.list_children(sts[0].storage_id, ptp.HANDLE_ROOT)?)
+                                        } catch {
+                                            e => .Err(e)
+                                        }
+                                        match move r_res {
+                                            .Err(e) => std.sys.Stdio.eprintln("[probe] list root failed: ${e}")
+                                            .Ok(items) => {
+                                                std.sys.Stdio.eprintln("[probe] root items=${items.len()}")
+                                                for k in 0..items.len() {
+                                                    std.sys.Stdio.eprintln("[probe]   root[${k}] h=${items[k].handle} '${items[k].filename}' dir=${items[k].is_folder()}")
+                                                }
+                                            }
+                                        }
+                                        std.sys.Stdio.eprintln("[probe] running index_device_catalog...")
+                                        let t0 = std.sys.Clock.now()
+                                        let (cat, _) = index_device_catalog(mut s, sts.view_of(), s.info.serial_number, transfer.Journal.empty())
+                                        let dt_ms = (std.sys.Clock.now() - t0) / 1000000u64
+                                        std.sys.Stdio.eprintln("[probe] indexed ${cat.len()} catalog item(s) in ${dt_ms} ms")
+                                        let shown = std.num.min<u64>(cat.len(), 5u64)
+                                        for m in 0..shown {
+                                            std.sys.Stdio.eprintln("[probe]   cat[${m}] h=${cat[m].info.handle} '${cat[m].info.filename}' (${transfer.format_bytes(cat[m].info.size)}) folder='${cat[m].folder_label}' date='${cat[m].info.capture_date}'")
+                                        }
+                                        if !cat.is_empty() {
+                                            let th_h = cat[0].info.handle
+                                            let th_res: Option<Vec<u8>> = try { s.get_thumb(th_h)? } catch { _ => .None }
+                                            match th_res {
+                                                .Some(b) => std.sys.Stdio.eprintln("[probe] get_thumb(h=${th_h}) OK: ${b.len()} bytes")
+                                                .None => std.sys.Stdio.eprintln("[probe] get_thumb(h=${th_h}): none")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            s.close()
+                        }
+                    }
+                }
+                usb.close_device(mut dev)
+            }
+        }
+    }
+    usb.exit_context(ctx)
+    std.sys.Stdio.eprintln("[probe] done.")
+    0u8
+}
+
+/// Runs the live native macOS Metal desktop application via `ui.app.Runner`.
+priv fn run_desktop_app(auto_demo: bool) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Process,
+    usb.LibUsb, std.Unsafe, ui.WindowHost, ui.desktop.Host
+} {
+    let (default_dest, default_backup, journal_path) = default_paths()
+    let usb_ctx = usb.init_context()
+    defer usb.exit_context(usb_ctx)
+
+    let .Some(worker) = spawn_worker(journal_path, auto_demo) else {
+        return 4u8
+    }
+    defer worker.stop()
+    let updater = spawn_updater(worker.evt_rx.sink())
+
+    let state = AppState {
+        dest_dir: default_dest
+        backup_dir: default_backup
+        today: today_stamp()
+    }
+    let usb_inflight = false
+    let last_scan_ns: u64 = 0u64
+    let glass_applied: Option<bool> = .None
+    // AppKit re-fits the window to its minimum when glass is attached or restyled. Hold the size
+    // from just before until that has settled.
+    let hold_size = ui.Size { w: WIN_W, h: WIN_H }
+    let hold_until_ns: u64 = 0u64
+
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    runner.set_quit_policy(.LastWindowClosed)
+    runner.set_idle_wait_ms(40u64)
+
+    // Kick off first non-blocking fast scan right away (never blocks UI thread!)
+    if !auto_demo {
+        usb_inflight = poll_usb_discovery(usb_ctx, mut state, worker, true)
+        last_scan_ns = std.sys.Clock.now()
+    }
+
+    let running = true
+    while running {
+        // 1. Drain worker events, decoded GPU thumbnails, and live transfer progress!
+        let (changed, finished_attempt) = drain_worker_into_state(mut state, worker, mut runner)
+        if finished_attempt {
+            usb_inflight = false
+        }
+        if changed {
+            runner.invalidate(ui.app.MAIN)
+        }
+
+        // Auto-detect newly plugged-in Android phones every 3 seconds (monotonic clock, NEVER while
+        // an open/claim attempt is already in flight or when showing InterfaceBusy!).
+        let should_poll = !(state.conn is .Connected { .. })
+            && !(state.conn is .InterfaceBusy { .. })
+            && !usb_inflight
+        if should_poll {
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= last_scan_ns + 3000000000u64 {
+                last_scan_ns = now_ns
+                usb_inflight = poll_usb_discovery(usb_ctx, mut state, worker, true)
+                runner.invalidate(ui.app.MAIN)
+            }
+        }
+
+        sync_window(mut state, mut runner)
+
+        // 2. Advance one pull-yield frame of `ui.app.Runner`.
+        running = runner.next(
+            mut state,
+            |s, mut sh| {
+                let win_title = match s.conn {
+                    .Connected { model, .. } => "Blood Drain — ${model}"
+                    _ => "Blood Drain"
+                }
+                let spec = ui.app.WindowSpec {
+                    kind: .Standard {
+                        initial_size: ui.Size { w: WIN_W, h: WIN_H }
+                        min: .Some(ui.Size { w: WIN_MIN_W, h: WIN_MIN_H })
+                        toolbar: .Unified { sidebar_w: 0.0 }
+                        close: .Close
+                        visible: true
+                    }
+                    theme: if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+                    capacity: 2048u64
+                }
+                sh.window_with(ui.app.MAIN, win_title, spec)
+                sh.on_quit(.Quit)
+                sh.every("poll", std.time.millis(80), .Tick)
+                // The liquid follows the frame clock while the Drain sheet is running.
+                if s.modal == .DrainReview && s.progress.active { sh.frame() }
+            },
+            |_wid, s, mut v| {
+                draw_app(s, mut v)
+            },
+            |mut s, move msg, mut cmds| {
+                update_state(mut s, move msg, mut cmds)
+            },
+        )
+        if !running || state.restarting {
+            // Immediately signal worker to unwind in parallel with window close -> zero beach ball!
+            worker.request_shutdown()
+            break
+        }
+
+        // Enable real macOS 26/27 Liquid Glass (`NSGlassEffectView`) behind the window and keep
+        // its appearance synced whenever dark/light theme toggles!
+        let want_dark = state.dark
+        let need_glass = match glass_applied {
+            .None => true
+            .Some(was_dark) => was_dark != want_dark
+        }
+        let now = std.sys.Clock.now()
+        if now < hold_until_ns && (state.win_w < hold_size.w || state.win_h < hold_size.h) {
+            resize_window(mut runner, hold_size)
+        }
+        if need_glass {
+            if glass_applied.is_some() { hold_size = ui.Size { w: state.win_w, h: state.win_h } }
+            hold_until_ns = now + 1200000000u64
+            let ok = runner.with_window(ui.app.MAIN) { mut sh =>
+                let _ = sh.set_glass(ui.GlassKnobs {
+                    glass_opacity: 1.0
+                    frost_opacity: 0.36
+                    tint_alpha: if want_dark { 0.14 } else { 0.10 }
+                    corner_radius: 0.0
+                    tint_rgb: if want_dark { 0x0A0D14u32 } else { 0xF5F7FCu32 }
+                    style: .Regular
+                    appearance: if want_dark { .Dark } else { .Light }
+                })
+            }
+            if ok {
+                glass_applied = .Some(want_dark)
+                state.glass = true
+                runner.invalidate(ui.app.MAIN)
+            }
+        }
+
+        // 3. Execute any queued UI actions (worker commands + native macOS `ui.desktop` dialogs!).
+        if !state.pending_actions.is_empty() {
+            let actions = std.mem.take(mut state.pending_actions)
+            execute_actions(move actions, usb_ctx, mut state, worker, updater, mut usb_inflight)
+            runner.invalidate(ui.app.MAIN)
+        }
+    }
+
+    // Clear macOS dock badge on exit
+    let _ = try { ui.desktop.set_dock_badge(.None)? } catch { _ => () }
+
+    // Quitting is when a waiting update goes in, whether or not the user asked for a restart.
+    if move updater is .Some(u) && u.stop() is .Some(staged) {
+        let _ = install_update(staged)
+        if state.restarting { relaunch_after_exit(staged.home.bundle) }
+    }
+    0u8
+}
+
+/// Performs a sub-millisecond descriptor-only USB bus scan on the main thread and hands any
+/// `MtpReady` candidate off to the background worker thread via `OpenUsbCandidate`.
+/// Returns `true` if a background open attempt is now in flight.
+priv fn poll_usb_discovery(
+    usb_ctx: u64,
+    mut s: AppState,
+    worker: WorkerHandle,
+    release_ptpcamerad: bool,
+) -> bool needs { usb.LibUsb, std.Unsafe } {
+    let found = usb.scan_candidates_fast(usb_ctx)
+    if found.is_empty() {
+        s.conn = .NoDevice
+        return false
+    }
+    let chosen_ix: Option<u64> = .None
+    for i in 0..found.len() {
+        if found[i].info.status is .MtpReady {
+            chosen_ix = .Some(i)
+            break
+        }
+    }
+    // Unref all non-chosen retained device pointers immediately!
+    for i in 0..found.len() {
+        let keep = match chosen_ix {
+            .Some(ci) => ci == i
+            .None => false
+        }
+        if !keep && found[i].dev_ptr != 0u64 {
+            usb.unref_candidate(found[i].dev_ptr)
+        }
+    }
+    let .Some(ix) = chosen_ix else {
+        let first = found[0].info
+        match first.status {
+            .ChargingOnly => {
+                let vendor = match usb.known_android_vendor(first.vid) {
+                    .Some(v) => v
+                    .None => "Android"
+                }
+                s.conn = .ChargingOnly { name: first.display_name(), vendor }
+            }
+            .InterfaceBusy => {
+                s.conn = .InterfaceBusy { name: first.display_name() }
+            }
+            .MtpReady => {}
+        }
+        return false
+    }
+    let target = found[ix].info.clone()
+    let dev_ptr = found[ix].dev_ptr
+    s.loading = true
+    s.conn = .Scanning
+    if worker.cmd_tx.try_send(.OpenUsbCandidate { dev_ptr, info: target, release_ptpcamerad }) is .Err(_) {
+        usb.unref_candidate(dev_ptr)
+        s.loading = false
+        return false
+    }
+    true
+}
+
+/// Resizes the window and its scene together. The host reports only the user's own resizes, so
+/// without the second half the content would stay at the old size inside a larger frame.
+priv fn resize_window(mut runner: ui.app.Runner<ui.app.Main, Msg>, size: ui.Size) needs { ui.WindowHost } {
+    let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return }
+    if runner.take_slot(ix) is .Some(slot) {
+        slot.sh.set_logical_size(size.w.to_u32(), size.h.to_u32())
+        slot.session.scene.slab.v.vw = size.w
+        slot.session.scene.slab.v.vh = size.h
+        slot.session.scene.invalidate()
+        runner.restore_slot(ix, move slot)
+    }
+}
+
+priv const REDRAW_AFTER: f32 = 300.0
+
+/// Carries what only the live window knows back into the state: its size, how far the content is
+/// scrolled, and any scroll the keyboard asked for. Scrolling itself never redraws. A new set of
+/// rows is declared once the viewport has moved most of the way through the overscan.
+priv fn sync_window(mut s: AppState, mut runner: ui.app.Runner<ui.app.Main, Msg>) {
+    let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return }
+    let stale = false
+    if runner.take_slot(ix) is .Some(slot) {
+        let size = slot.session.scene.vp()
+        if size.w != s.win_w || size.h != s.win_h {
+            s.win_w = size.w
+            s.win_h = size.h
+            stale = true
+        }
+        let id = content_scroll_id(s)
+        // A view that was just opened has no scroll range until it is on screen, so keep asking.
+        if s.scroll_to is .Some(want) && scroll_to(mut slot.session.scene, id, want) { s.scroll_to = .None }
+        let y = if s.scroll_to.is_some() { s.scroll_y } else { slot.session.scene.scroll_of(id) }
+        if std.f32.abs(y - s.scroll_y) > REDRAW_AFTER || (y == 0.0 && s.scroll_y != 0.0) {
+            s.scroll_y = y
+            stale = true
+        }
+        if s.palette_open {
+            let list = palette_scroll_id()
+            if s.palette_scroll_to is .Some(want) && scroll_to(mut slot.session.scene, list, want) { s.palette_scroll_to = .None }
+            s.palette_scroll_y = slot.session.scene.scroll_of(list)
+        }
+        runner.restore_slot(ix, move slot)
+    }
+    if stale {
+        queue_visible_thumbs(mut s)
+        runner.invalidate(ui.app.MAIN)
+    }
+}
+
+/// False while `id` is not laid out yet.
+priv fn scroll_to(mut scene: ui.Scene<Msg>, id: ui.Id, y: f32) -> bool {
+    let .Some(range) = scene.scroll_range_of(id) else { return false }
+    let _ = scene.eph.scroll_by(id, y - scene.scroll_of(id), range.most, scene.now_ns)
+    scene.invalidate()
+    true
+}
+
+/// Drains worker events, GPU thumbnail textures, and live transfer telemetry into `AppState`.
+/// Returns `(dirty, finished_connect_attempt)`.
+priv fn drain_worker_into_state(
+    mut s: AppState,
+    worker: WorkerHandle,
+    mut runner: ui.app.Runner<ui.app.Main, Msg>,
+) -> (bool, bool) needs { ui.WindowHost, ui.desktop.Host, std.sys.Clock } {
+    let dirty = false
+    let finished_attempt = false
+
+    // Release any GPU thumbnail textures evicted by disconnect or device switch.
+    if !s.pending_release_images.is_empty() {
+        let to_free = std.mem.take(mut s.pending_release_images)
+        let _ = runner.with_window(ui.app.MAIN) { mut sh =>
+            for i in 0..to_free.len() {
+                sh.release_image(to_free[i])
+            }
+        }
+    }
+
+    // 1. Drain worker events
+    let evs: Vec<WorkerEvent> = []
+    let _ = worker.evt_rx.drain(mut evs)
+    for ev in move evs {
+        match move ev {
+            .DeviceLoaded { session_gen, conn, storages, catalog, root_items, pref } => {
+                finished_attempt = true
+                apply_worker_event(mut s, .DeviceLoaded { session_gen, conn, storages, catalog, root_items, pref })
+            }
+            .ConnChanged { state } => {
+                finished_attempt = true
+                apply_worker_event(mut s, .ConnChanged { state })
+            }
+            .TransferFinished { receipt } => {
+                if receipt.session_gen == s.session_gen {
+                    let _ = try { ui.desktop.set_dock_badge(.None)? } catch { _ => () }
+                    let note_body = receipt.headline()
+                    let _ = try {
+                        ui.desktop.notify(ui.desktop.Notification {
+                            title: "Blood Drain"
+                            body: note_body
+                        })?
+                    } catch { _ => () }
+                    apply_worker_event(mut s, .TransferFinished { receipt })
+                }
+            }
+            other => {
+                apply_worker_event(mut s, move other)
+            }
+        }
+        dirty = true
+    }
+
+    // 2. Upload decoded RGBA thumbnails directly to Metal GPU!
+    let thumbs: Vec<DecodedThumb> = []
+    let _ = worker.thumb_rx.drain(mut thumbs)
+    for th in move thumbs {
+        let uploaded_id: ui.ImageId = ui.ImageId.none()
+        let _ = runner.with_window(ui.app.MAIN) { mut sh =>
+            uploaded_id = sh.upload_image(th.rgba.view_of(), th.w, th.h)
+        }
+        if !uploaded_id.is_none() {
+            keep_thumb(mut s, th.handle, uploaded_id)
+            dirty = true
+        }
+    }
+
+    // 3. Poll live transfer progress using real monotonic elapsed time for accurate MB/s!
+    let snap = worker.progress.with_mutex { p => p.clone() }
+    if snap.active {
+        let now_ns = std.sys.Clock.now()
+        let dt_ns = if s.last_sample_ns > 0u64 && now_ns > s.last_sample_ns {
+            now_ns - s.last_sample_ns
+        } else {
+            0u64
+        }
+        if dt_ns >= 80000000u64 || s.last_sample_ns == 0u64 {
+            let delta = if snap.total_bytes >= s.last_sample_bytes {
+                snap.total_bytes - s.last_sample_bytes
+            } else {
+                0u64
+            }
+            let inst_bps = if dt_ns > 0u64 {
+                (delta * 1000000000u64) / dt_ns
+            } else {
+                0u64
+            }
+            s.last_sample_bytes = snap.total_bytes
+            s.last_sample_ns = now_ns
+            let prev_bps = s.progress.speed_bps
+            let smooth_bps = if prev_bps == 0u64 { inst_bps } else { (prev_bps * 3u64 + inst_bps) / 4u64 }
+            snap.speed_bps = smooth_bps
+            let mb_s = smooth_bps.to_f32() / 1000000.0
+            s.speed_samples.push(if mb_s < 0.2 { 0.2 } else { mb_s })
+            if s.speed_samples.len() > 28u64 {
+                s.speed_samples.drop_front(1u64)
+            }
+        } else {
+            snap.speed_bps = s.progress.speed_bps
+        }
+        s.progress = move snap
+        if s.progress.grand_total > 0u64 {
+            let pct = (s.progress.total_bytes * 100u64) / s.progress.grand_total
+            let _ = try { ui.desktop.set_dock_badge(.Some("${pct}%"))? } catch { _ => () }
+        }
+        dirty = true
+    }
+    // An idle snapshot does not end a transfer: the worker may not have started yet. Its finished
+    // event does, so the Drain sheet goes straight from progress to receipt.
+
+    (dirty, finished_attempt)
+}
+
+/// Dispatches UI side-effect actions to the background worker or native macOS `ui.desktop` APIs.
+priv fn execute_actions(
+    move actions: Vec<AppAction>,
+    usb_ctx: u64,
+    mut s: AppState,
+    worker: WorkerHandle,
+    updater: Option<Updater>,
+    mut usb_inflight: bool,
+) needs { ui.desktop.Host, std.sys.Fs, usb.LibUsb, std.Unsafe } {
+    for act in move actions {
+        match move act {
+            .ScanUsb => {
+                if !usb_inflight {
+                    usb_inflight = poll_usb_discovery(usb_ctx, mut s, worker, true)
+                }
+            }
+            .ConnectDemo => { let _ = worker.cmd_tx.send(.ConnectDemo) }
+            .Disconnect => { let _ = worker.cmd_tx.send(.Disconnect) }
+            .ReconnectDemo => { let _ = worker.cmd_tx.send(.ReconnectDemo) }
+            .BrowseFolder { storage_id, parent } => {
+                let _ = worker.cmd_tx.send(.BrowseFolder { storage_id, parent })
+            }
+            .RefreshAll => { let _ = worker.cmd_tx.send(.RefreshCatalog) }
+            .RequestThumb { handle } => {
+                // A full queue is retried as soon as the view asks again.
+                if worker.thumb_cmd_tx.try_send(handle) is .Err(_) { let _ = s.thumb_requested.remove(handle) }
+            }
+            .StartDownload { items, dest_dir, organize_by_date, policy, skip_journal } => {
+                worker.cancel.with { a => a.store(false, .Relaxed) }
+                let _ = worker.cmd_tx.send(.StartDownload {
+                    items
+                    dest_dir
+                    organize_by_date
+                    policy
+                    skip_journal
+                })
+            }
+            .CancelTransfer => {
+                worker.cancel.with { a => a.store(true, .Relaxed) }
+            }
+            .PickDestFolder => {
+                let picked: Option<Vec<str>> = try {
+                    ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                        title: .Some("Choose Mac Destination Folder")
+                        prompt: .Some("Select Folder")
+                        directory: if s.dest_dir.is_empty() { .None } else { .Some(s.dest_dir.clone()) }
+                        can_choose_files: false
+                        can_choose_directories: true
+                        allows_multiple: false
+                    })?
+                } catch {
+                    _ => .None
+                }
+                if move picked is .Some(paths) && !paths.is_empty() {
+                    s.dest_dir = paths[0].clone()
+                    if s.conn is .Connected { serial, .. } {
+                        let _ = worker.cmd_tx.send(.SavePrefs {
+                            serial: serial.clone()
+                            dest_dir: s.dest_dir.clone()
+                            organize_by_date: s.organize_by_date
+                            backup_dir: s.backup_dir.clone()
+                            backup_scope: s.backup_scope.key()
+                        })
+                    }
+                    let _ = s.toasts.push(.Info, "Destination updated", short_mac_path(s.dest_dir), 3000u32, true)
+                }
+            }
+            .PickBackupFolder => {
+                let picked: Option<Vec<str>> = try {
+                    ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                        title: .Some("Choose Incremental Backup Folder on Mac")
+                        prompt: .Some("Select Backup Folder")
+                        directory: if s.backup_dir.is_empty() { .None } else { .Some(s.backup_dir.clone()) }
+                        can_choose_files: false
+                        can_choose_directories: true
+                        allows_multiple: false
+                    })?
+                } catch {
+                    _ => .None
+                }
+                if move picked is .Some(paths) && !paths.is_empty() {
+                    s.backup_dir = paths[0].clone()
+                    s.sync_plan = .None
+                    if s.conn is .Connected { serial, .. } {
+                        let _ = worker.cmd_tx.send(.SavePrefs {
+                            serial: serial.clone()
+                            dest_dir: s.dest_dir.clone()
+                            organize_by_date: s.organize_by_date
+                            backup_dir: s.backup_dir.clone()
+                            backup_scope: s.backup_scope.key()
+                        })
+                        s.sync_scanning = true
+                        worker.cancel.with { a => a.store(false, .Relaxed) }
+                        let _ = worker.cmd_tx.send(.ScanBackup {
+                            backup_dir: s.backup_dir.clone()
+                            scope: s.backup_scope
+                        })
+                    }
+                    let _ = s.toasts.push(.Info, "Backup folder updated", short_mac_path(s.backup_dir), 3000u32, true)
+                }
+            }
+            .ScanBackup { backup_dir, scope } => {
+                worker.cancel.with { a => a.store(false, .Relaxed) }
+                let _ = worker.cmd_tx.send(.ScanBackup { backup_dir, scope })
+            }
+            .StartBackup { plan } => {
+                worker.cancel.with { a => a.store(false, .Relaxed) }
+                let _ = worker.cmd_tx.send(.RunBackup { plan })
+            }
+            .PickUploadFiles { storage_id, parent } => {
+                let picked: Option<Vec<str>> = try {
+                    ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                        title: .Some("Send Files to Android")
+                        prompt: .Some("Send to Phone")
+                        can_choose_files: true
+                        can_choose_directories: false
+                        allows_multiple: true
+                    })?
+                } catch {
+                    _ => .None
+                }
+                if move picked is .Some(paths) && !paths.is_empty() {
+                    worker.cancel.with { a => a.store(false, .Relaxed) }
+                    s.progress = transfer.ProgressSnapshot {
+                        active: true
+                        is_upload: true
+                        total_files: paths.len()
+                        current_file: paths[0].clone()
+                    }
+                    let _ = worker.cmd_tx.send(.UploadFiles { paths, storage_id, parent })
+                }
+            }
+            .RevealInFinder { path } => {
+                // Never create files or directories when revealing!
+                let present = try { std.sys.Fs.exists(path)? } catch { _ => false }
+                if !present {
+                    let _ = s.toasts.push(.Warning, "Path not found on Mac", short_mac_path(path), 3500u32, true)
+                } else {
+                    let _ = try { ui.desktop.reveal_file(path)? } catch { _ => () }
+                }
+            }
+            .CreateFolder { session_gen, storage_id, parent, name } => {
+                let _ = worker.cmd_tx.send(.CreateFolder { session_gen, storage_id, parent, name })
+            }
+            .RenameObject { session_gen, handle, new_name } => {
+                let _ = worker.cmd_tx.send(.RenameObject { session_gen, handle, new_name })
+            }
+            .DeleteObjects { session_gen, handles } => {
+                let _ = worker.cmd_tx.send(.DeleteObjects { session_gen, handles })
+            }
+            .FreeSpace { session_gen, verified } => {
+                let _ = worker.cmd_tx.send(.FreeSpace { session_gen, verified })
+            }
+            .UpdateDemoFaults { disconnect_mid, split_headers, no_prop_list } => {
+                let _ = worker.cmd_tx.send(.SetDemoFaults { disconnect_mid, split_headers, no_prop_list })
+            }
+            .SavePrefs { serial, dest_dir, organize_by_date, backup_dir, backup_scope } => {
+                let _ = worker.cmd_tx.send(.SavePrefs { serial, dest_dir, organize_by_date, backup_dir, backup_scope })
+            }
+            .CheckForUpdates => {
+                if updater is .Some(u) { u.check_now() }
+            }
+        }
+    }
+}
+
+/// Renders a Retina 2x offscreen Metal GPU screenshot of any Blood Drain screen for visual QA!
+priv fn run_headless_screenshot(out_png: str, screen: str, dark: bool, w: f32, h: f32) -> u8 needs { ui.WindowHost } {
+    let state = build_demo_snapshot(screen)
+    state.dark = dark
+    state.win_w = w
+    state.win_h = h
+
+    let sh = ui.Window.open(
+        w,
+        h,
+        "Blood Drain",
+        if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+    )
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    // Upload real JPEG thumbnails from the binary Demo Phone responder to Metal GPU!
+    if state.conn is .Connected { .. } {
+        let shared = std.sync.Shared.new_mutex(demo.Responder.pixel_demo())
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { demo.DemoPipe(shared.share()) } {
+            let sess_opt: Option<mtp.Session> = try { .Some(mtp.Session.open()?) } catch { _ => .None }
+            if move sess_opt is .Some(sess) {
+                for i in 0..state.catalog.len() {
+                    let handle = state.catalog[i].info.handle
+                    let thumb_opt: Option<Vec<u8>> = try { sess.get_thumb(handle)? } catch { _ => .None }
+                    if move thumb_opt is .Some(jpg) {
+                        let img_opt: Option<image.Image> = try { .Some(image.decode(jpg.view_of(), image.Caps.default())?) } catch { _ => .None }
+                        if move img_opt is .Some(dec) {
+                            let id = sh.upload_image(dec.pixels.view_of(), dec.w.to_u64(), dec.h.to_u64())
+                            if !id.is_none() {
+                                state.thumb_ids.insert(handle, id)
+                            }
+                        }
+                    }
+                }
+                sess.close()
+            }
+        }
+    }
+
+    let scene = ui.Scene.open<Msg>(2048u64, w, h)
+    scene.input_with(mut state, .Tick { now_ns: 500000000u64 }, draw_app) { mut s, move m, move c =>
+        update_state(mut s, move m, mut c)
+        move c
+    }
+    let kind = scene.step_host_with(state, mut sh, draw_app)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    if sh.screenshot(out_png) { 0u8 } else { 3u8 }
+}
+
+/// Builds a rich populated `AppState` for a named screenshot scenario (see `--help`).
+pub fn build_demo_snapshot(screen: str) -> AppState {
+    let state = AppState {
+        dest_dir: "/Users/me/Pictures/Blood Drain"
+        backup_dir: "/Users/me/Backups/Blood Drain/Pixel 10 Pro"
+        today: 20261229u64
+    }
+    if screen == "home" || screen == "home-update" {
+        state.conn = .NoDevice
+        if screen == "home-update" { state.update = .Ready { version: "1.0.42" } }
+        return state
+    }
+    if screen == "charging" {
+        state.conn = .ChargingOnly { name: "Pixel 10 Pro", vendor: "Google" }
+        return state
+    }
+    if screen == "busy" {
+        state.conn = .InterfaceBusy { name: "Pixel 10 Pro" }
+        return state
+    }
+    if screen == "unplugged" {
+        state.conn = .NoDevice
+        state.receipt = .Some(transfer.TransferReceipt {
+            device_serial: "DEMO-PIXEL10-9F42", copied_count: 5u64, remaining_count: 9u64
+            disconnected: true, total_bytes_copied: 310000000u64, dest_dir: state.dest_dir.clone()
+        })
+        return state
+    }
+
+    let shared = std.sync.Shared.new_mutex(demo.Responder.pixel_demo())
+    defer std.sync.Shared.release_mutex(move shared)
+    let journal = transfer.Journal.empty()
+    provide { demo.DemoPipe(shared.share()) } {
+        let opened: Option<(mtp.Session, Vec<mtp.StorageInfo>, Vec<CatalogItem>, Vec<CatalogItem>)> = try {
+            let s = mtp.Session.open()?
+            let sts = s.get_storages()?
+            let (cat, root) = index_device_catalog(mut s, sts.view_of(), s.info.serial_number, journal)
+            .Some((move s, move sts, move cat, move root))
+        } catch { _ => .None }
+        if move opened is .Some((s, sts, cat, root)) {
+            // Mark 2 older photos as already imported so the COPIED badges shine!
+            if cat.len() >= 4u64 {
+                cat[cat.len() - 1u64].imported = true
+                cat[cat.len() - 2u64].imported = true
+            }
+            state.conn = .Connected {
+                is_demo: true
+                model: s.info.model.clone()
+                manufacturer: s.info.manufacturer.clone()
+                serial: s.info.serial_number.clone()
+                android_ver: s.info.device_version.clone()
+                speed_label: "USB 3.2 · 10 Gbps (Demo)"
+            }
+            state.storages = move sts
+            if !state.storages.is_empty() { state.active_storage = state.storages[0].storage_id }
+            state.catalog = move cat
+            state.folder_items = move root
+            state.drain_plan = compute_drain_plan(state.catalog.view_of())
+            s.close()
+        }
+    }
+
+    state.nav = .Recent
+    let snapshot = transfer.ProgressSnapshot {
+        active: true
+        file_index: 5u64
+        total_files: 14u64
+        current_file: "straße_rain_4k60.mp4"
+        file_bytes: 180000u64
+        file_total: 327680u64
+        total_bytes: 492000000u64
+        grand_total: 840000000u64
+        speed_bps: 86400000u64
+    }
+    let samples: Vec<f32> = [42.0, 58.0, 64.0, 71.0, 69.0, 82.0, 88.0, 84.0, 91.0, 86.0, 79.0, 85.0, 93.0, 89.0, 86.4]
+    let receipt = transfer.TransferReceipt {
+        session_gen: 1u64
+        device_serial: "DEMO-PIXEL10-9F42"
+        copied_count: 12u64
+        skipped_count: 2u64
+        total_bytes_copied: 1420000000u64
+        dest_dir: state.dest_dir.clone()
+        last_dest_path: "${state.dest_dir}/2026/12/PXL_20261229_091422.jpg"
+        verified: [transfer.VerifiedOrigin { handle: 108u32, filename: "PXL_20261229_091422.jpg", size: 48200u64, dest_path: "${state.dest_dir}/2026/12/PXL_20261229_091422.jpg", digest_hex: "00000000:0000000000000000" }]
+    }
+    refresh_view(mut state)
+    match screen {
+        "new" => { state.nav = .New }
+        "list" => { state.view_mode = .List }
+        "update" => { state.update = .Ready { version: "1.0.42" } }
+        "browse" => {
+            state.nav = .Storage { storage_id: state.active_storage }
+            state.view_mode = .List
+            state.crumbs = [Crumb { handle: ptp.HANDLE_ROOT, name: "Internal shared storage" }]
+        }
+        "inspector" => {
+            state.inspector_open = true
+            state.selected = [state.items[0].info.handle]
+        }
+        "multi" => {
+            state.inspector_open = true
+            for i in 0..6u64 { state.selected.push(state.items[i].info.handle) }
+        }
+        "menu" => {
+            state.selected = [state.items[2].info.handle]
+            state.menu = .File { handle: state.items[2].info.handle, x: 620.0, y: 230.0 }
+        }
+        "sort" => { state.menu = .Sort { x: WIN_W - 322.0, y: 56.0 } }
+        "device" => { state.menu = .Device { x: 10.0, y: 116.0 } }
+        "palette" => { state.palette_open = true }
+        "find" => {
+            state.palette_open = true
+            state.palette_query = "night"
+        }
+        "drain" => { state.modal = .DrainReview }
+        "draining" => {
+            state.modal = .DrainReview
+            state.progress = snapshot
+            state.speed_samples = samples
+        }
+        "drained" => {
+            state.session_gen = 1u64
+            state.modal = .DrainReview
+            state.receipt = .Some(receipt)
+        }
+        "backup" => {
+            state.modal = .BackupSync
+            state.sync_plan = .Some(transfer.SyncPlan {
+                backup_dir: state.backup_dir.clone()
+                scope: .AllUserFolders
+                new_files: 14u64
+                updated_files: 2u64
+                unchanged_count: 418u64
+                unchanged_bytes: 12400000000u64
+                total_copy_bytes: 842000000u64
+                scanned_folders: 11u64
+            })
+        }
+        "transfer" => {
+            state.progress = snapshot
+            state.speed_samples = samples
+        }
+        "receipt" => {
+            state.session_gen = 1u64
+            state.receipt = .Some(receipt)
+        }
+        "delete" => { state.modal = .DeleteConfirm { handles: [state.items[0].info.handle] } }
+        "rename" => {
+            state.modal_input = state.items[0].info.filename.clone()
+            state.modal = .Rename { handle: state.items[0].info.handle, old_name: state.modal_input.clone() }
+        }
+        "faults" => {
+            state.modal = .FaultLab
+            state.fault_disconnect_mid = true
+        }
+        "empty" => {
+            state.nav = .New
+            for i in 0..state.catalog.len() { state.catalog[i].imported = true }
+            state.drain_plan = compute_drain_plan(state.catalog.view_of())
+        }
+        "loading" => {
+            state.nav = .New
+            state.catalog.clear()
+            state.loading = true
+            state.drain_plan = DrainPlan {}
+        }
+        _ => {
+            state.selected = [state.items[0].info.handle, state.items[3].info.handle]
+        }
+    }
+    refresh_view(mut state)
+    state
+}

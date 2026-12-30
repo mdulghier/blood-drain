@@ -1,0 +1,815 @@
+/// Pure state transitions (`update`) and worker-event ingestion (`apply_worker_event`) for Blood Drain.
+///
+/// Kept free of `ui.WindowHost` / OS side effects so every user interaction is 100% unit-testable
+/// headlessly via `ui.Scene` + `ui.FakeShell`.
+namespace blood_drain
+
+/// Applies a single user/UI message to `AppState`, queueing side effects into `s.pending_actions`.
+pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    // The toast clock ticks many times a second and never changes what is listed.
+    let ticking = msg is .Tick
+    apply_msg(mut s, move msg, mut cmds)
+    if !ticking {
+        refresh_view(mut s)
+        queue_visible_thumbs(mut s)
+    }
+}
+
+priv fn to_top(mut s: AppState) {
+    s.view_gen += 1u64
+    s.scroll_y = 0.0
+    s.scroll_to = .None
+}
+
+/// Starts a view from its top with nothing selected.
+priv fn reset_view(mut s: AppState) {
+    s.selected.clear()
+    s.cursor = .None
+    s.anchor = .None
+    s.menu = .None
+    to_top(mut s)
+}
+
+priv fn go_to(mut s: AppState, section: NavSection) {
+    s.nav = section
+    reset_view(mut s)
+    match section {
+        .New | .Recent | .Photos | .Videos | .Screenshots => { s.view_mode = .Grid }
+        .Downloads | .Documents => { s.view_mode = .List }
+        .Storage { storage_id } => {
+            s.active_storage = storage_id
+            s.view_mode = .List
+            let sname = find_storage_label(s.storages.view_of(), storage_id)
+            s.crumbs = [Crumb { handle: ptp.HANDLE_ROOT, name: sname }]
+            s.folder_items.clear()
+            s.loading = true
+            s.pending_actions.push(.BrowseFolder { storage_id, parent: ptp.HANDLE_ROOT })
+        }
+    }
+}
+
+priv fn open_folder(mut s: AppState, storage_id: u32, handle: u32, name: str) {
+    if !(s.nav == .Storage { storage_id }) || s.crumbs.is_empty() {
+        s.crumbs = [Crumb { handle: ptp.HANDLE_ROOT, name: find_storage_label(s.storages.view_of(), storage_id) }]
+    }
+    s.nav = .Storage { storage_id }
+    s.active_storage = storage_id
+    s.view_mode = .List
+    reset_view(mut s)
+    s.crumbs.push(Crumb { handle, name: name.clone() })
+    s.folder_items.clear()
+    s.loading = true
+    s.pending_actions.push(.BrowseFolder { storage_id, parent: handle })
+}
+
+/// Arrow keys: along the row, or to the closest file in the next one. Lists only go up and down.
+priv fn move_cursor(mut s: AppState, step: Step, extend: bool) {
+    let n = s.items.len()
+    if n == 0u64 { return }
+    let next = match s.index_of(s.cursor) {
+        .None => 0u64
+        .Some(at) => {
+            let back = if at > 0u64 { at - 1u64 } else { 0u64 }
+            let ahead = std.num.min<u64>(at + 1u64, n - 1u64)
+            if s.view_mode == .List {
+                match step { .Up => back, .Down => ahead, _ => at }
+            } else {
+                match step {
+                    .Left => back
+                    .Right => ahead
+                    .Up => current_flow(s).step_row(at, false)
+                    .Down => current_flow(s).step_row(at, true)
+                }
+            }
+        }
+    }
+    let handle = s.items[next].info.handle
+    s.pick(handle, if extend { .Range } else { .Only })
+    reveal(mut s, next)
+}
+
+/// Scrolls just far enough to show item `ix` with a little air around it.
+priv fn reveal(mut s: AppState, ix: u64) {
+    let span = if s.view_mode == .List {
+        Option<(f32, f32)>.Some((LIST_HEAD + LIST_ROW * ix.to_f32(), LIST_ROW))
+    } else {
+        current_flow(s).row_span(ix)
+    }
+    let .Some((top, h)) = span else { return }
+    let view_h = content_height(s.win_h)
+    let to = if top - 10.0 < s.scroll_y { std.num.max<f32>(top - 10.0, 0.0) }
+        else if top + h + 14.0 > s.scroll_y + view_h { top + h + 14.0 - view_h }
+        else { return }
+    s.scroll_y = to
+    s.scroll_to = .Some(to)
+}
+
+priv fn begin_transfer(mut s: AppState, files: u64, bytes: u64, first: str) {
+    s.receipt = .None
+    s.speed_samples.clear()
+    s.last_sample_bytes = 0u64
+    s.last_sample_ns = 0u64
+    s.progress = transfer.ProgressSnapshot {
+        active: true
+        is_upload: false
+        total_files: files
+        grand_total: bytes
+        current_file: first.clone()
+    }
+}
+
+priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .ScanUsb => {
+            s.conn = .Scanning
+            s.pending_actions.push(.ScanUsb)
+        }
+        .ConnectDemo => {
+            s.loading = true
+            s.conn = .Scanning
+            s.pending_actions.push(.ConnectDemo)
+        }
+        .DisconnectDevice => {
+            s.session_gen += 1u64
+            s.selected.clear()
+            s.catalog.clear()
+            s.folder_items.clear()
+            s.storages.clear()
+            s.crumbs.clear()
+            release_cached_thumbs(mut s)
+            s.receipt = .None
+            s.progress.active = false
+            s.modal = .None
+            reset_view(mut s)
+            s.nav_chosen = false
+            s.conn = .NoDevice
+            s.pending_actions.push(.Disconnect)
+        }
+        .ReconnectDemo => {
+            s.loading = true
+            s.fault_disconnect_mid = false
+            s.pending_actions.push(.ReconnectDemo)
+        }
+        .SelectNav { section } => {
+            s.nav_chosen = true
+            s.search = ""
+            go_to(mut s, section)
+        }
+        .JumpCrumb { index } => {
+            if index < s.crumbs.len() {
+                let target_h = s.crumbs[index].handle
+                s.crumbs.truncate(index + 1u64)
+                reset_view(mut s)
+                s.loading = true
+                s.pending_actions.push(.BrowseFolder { storage_id: s.active_storage, parent: target_h })
+            }
+        }
+        .GoParent | .GoBack => {
+            if s.nav is .Storage { .. } && s.crumbs.len() > 1u64 {
+                let next_idx = s.crumbs.len() - 2u64
+                let target_h = s.crumbs[next_idx].handle
+                s.crumbs.truncate(next_idx + 1u64)
+                reset_view(mut s)
+                s.loading = true
+                s.pending_actions.push(.BrowseFolder { storage_id: s.active_storage, parent: target_h })
+            }
+        }
+        .SetViewMode { mode } => {
+            s.view_mode = mode
+            to_top(mut s)
+        }
+        .SetSort { sort } => {
+            s.menu = .None
+            s.sort_by = sort
+            to_top(mut s)
+        }
+        .SearchChanged { query } => {
+            s.search = query
+            to_top(mut s)
+        }
+        .FocusSearch => {
+            cmds.focus(search_field_id())
+        }
+        .LeaveSearch => {
+            cmds.focus(ui.Id.none())
+            if !s.items.is_empty() {
+                s.pick(s.items[0].info.handle, .Only)
+                reveal(mut s, 0u64)
+            }
+        }
+        .ToggleTheme => {
+            s.dark = !s.dark
+        }
+        .ToggleInspector => {
+            s.inspector_open = !s.inspector_open
+        }
+        .Refresh => {
+            if s.conn is .Connected { .. } {
+                s.loading = true
+                s.pending_actions.push(.RefreshAll)
+                if s.nav is .Storage { storage_id } {
+                    let parent = current_folder_handle(s)
+                    s.pending_actions.push(.BrowseFolder { storage_id, parent })
+                }
+            } else {
+                s.pending_actions.push(.ScanUsb)
+            }
+        }
+        .ClickItem { handle, pick } => {
+            s.menu = .None
+            s.pick(handle, pick)
+        }
+        .OpenItem { handle } => {
+            s.menu = .None
+            if s.find_item(handle) is .Some(it) {
+                if it.info.is_folder() {
+                    s.nav_chosen = true
+                    open_folder(mut s, it.info.storage_id, handle, it.info.filename)
+                } else {
+                    s.pick(handle, .Only)
+                    s.inspector_open = true
+                }
+            }
+        }
+        .RevealItem { handle } => {
+            s.nav_chosen = true
+            s.search = ""
+            go_to(mut s, .Recent)
+            refresh_view(mut s)
+            s.pick(handle, .Only)
+            s.inspector_open = true
+            if s.index_of(.Some(handle)) is .Some(ix) { reveal(mut s, ix) }
+        }
+        .MoveCursor { step, extend } => {
+            move_cursor(mut s, step, extend)
+        }
+        .Primary => {
+            if !(s.conn is .Connected { .. }) || s.progress.active { return }
+            let picked = selected_items(s)
+            if picked.len() == 1u64 && picked[0].info.is_folder() {
+                apply_msg(mut s, .OpenItem { handle: picked[0].info.handle }, mut cmds)
+            } else if !picked.is_empty() {
+                apply_msg(mut s, .CopySelectedToMac, mut cmds)
+            } else {
+                apply_msg(mut s, .OpenDrainModal, mut cmds)
+            }
+        }
+        .ClickAway => {
+            s.selected.clear()
+            s.cursor = .None
+            s.anchor = .None
+        }
+        .OpenMenu { menu } => {
+            if menu is .File { handle, .. } && !s.is_selected(handle) { s.pick(handle, .Only) }
+            s.menu = menu
+        }
+        .CloseMenu => {
+            s.menu = .None
+        }
+        .OpenPalette => {
+            s.menu = .None
+            s.palette_open = true
+            s.palette_scroll_y = 0.0
+            s.palette_scroll_to = .None
+            s.palette_query = ""
+            s.palette_ix = 0u64
+            cmds.focus(palette_field_id())
+        }
+        .ClosePalette => {
+            s.palette_open = false
+        }
+        .PaletteQuery { query } => {
+            s.palette_query = query
+            s.palette_ix = 0u64
+            s.palette_scroll_to = .Some(0.0)
+        }
+        .PaletteMove { down } => {
+            let n = palette_rows(s).len()
+            if n > 0u64 {
+                s.palette_ix = if down { (s.palette_ix + 1u64) % n } else { (s.palette_ix + n - 1u64) % n }
+                let (top, h) = palette_row_span(palette_rows(s).view_of(), s.palette_ix)
+                if top < s.palette_scroll_y {
+                    s.palette_scroll_to = .Some(top)
+                } else if top + h > s.palette_scroll_y + PALETTE_LIST_H {
+                    s.palette_scroll_to = .Some(top + h - PALETTE_LIST_H)
+                }
+            }
+        }
+        .PaletteRun => {
+            let rows = palette_rows(s)
+            s.palette_open = false
+            if s.palette_ix < rows.len() {
+                apply_msg(mut s, rows[s.palette_ix].msg.clone(), mut cmds)
+            }
+        }
+        .SelectAll => {
+            s.selected.clear()
+            for i in 0..s.items.len() {
+                if !s.items[i].info.is_folder() { s.selected.push(s.items[i].info.handle) }
+            }
+        }
+        .ClearSelection => {
+            // Escape backs out one layer at a time, and hands the arrow keys back to the files.
+            cmds.focus(ui.Id.none())
+            if s.palette_open {
+                s.palette_open = false
+            } else if !(s.modal is .None) {
+                s.modal = .None
+            } else if !(s.menu is .None) {
+                s.menu = .None
+            } else if !s.search.is_empty() {
+                s.search = ""
+            } else if !s.selected.is_empty() {
+                s.selected.clear()
+                s.cursor = .None
+                s.anchor = .None
+            } else if s.inspector_open {
+                s.inspector_open = false
+            }
+        }
+        .PickDestFolder => {
+            s.pending_actions.push(.PickDestFolder)
+        }
+        .RevealDestInFinder => {
+            if !s.dest_dir.is_empty() {
+                s.pending_actions.push(.RevealInFinder { path: s.dest_dir.clone() })
+            }
+        }
+        .RevealPathInFinder { path } => {
+            if !path.is_empty() {
+                s.pending_actions.push(.RevealInFinder { path })
+            }
+        }
+        .ToggleOrganizeByDate => {
+            s.organize_by_date = !s.organize_by_date
+            queue_save_prefs(mut s)
+        }
+        .CycleConflictPolicy => {
+            s.conflict_policy = match s.conflict_policy {
+                .Rename => .Skip
+                .Skip => .Overwrite
+                .Overwrite => .Rename
+            }
+        }
+        .OpenDrainModal => {
+            if !(s.conn is .Connected { .. }) { return }
+            s.menu = .None
+            s.drain_plan = compute_drain_plan(s.catalog.view_of())
+            // An old receipt would hide the review of files that arrived since.
+            if !s.progress.active && !s.drain_plan.items.is_empty() { s.receipt = .None }
+            s.modal = .DrainReview
+        }
+        .OpenBackupModal => {
+            if !(s.conn is .Connected { .. }) { return }
+            s.menu = .None
+            s.modal = .BackupSync
+            if !s.sync_scanning && !s.backup_dir.is_empty() {
+                s.sync_scanning = true
+                s.pending_actions.push(.ScanBackup {
+                    backup_dir: s.backup_dir.clone()
+                    scope: s.backup_scope
+                })
+            }
+        }
+        .PickBackupFolder => {
+            s.pending_actions.push(.PickBackupFolder)
+        }
+        .RevealBackupInFinder => {
+            if !s.backup_dir.is_empty() {
+                s.pending_actions.push(.RevealInFinder { path: s.backup_dir.clone() })
+            }
+        }
+        .SetBackupScope { scope } => {
+            if s.backup_scope != scope {
+                s.backup_scope = scope
+                s.sync_plan = .None
+                queue_save_prefs(mut s)
+                if !s.backup_dir.is_empty() {
+                    s.sync_scanning = true
+                    s.pending_actions.push(.ScanBackup {
+                        backup_dir: s.backup_dir.clone()
+                        scope: s.backup_scope
+                    })
+                }
+            }
+        }
+        .RescanBackup => {
+            if !s.sync_scanning && !s.backup_dir.is_empty() {
+                s.sync_scanning = true
+                s.pending_actions.push(.ScanBackup {
+                    backup_dir: s.backup_dir.clone()
+                    scope: s.backup_scope
+                })
+            }
+        }
+        .StartBackup => {
+            s.modal = .None
+            let .Some(plan) = s.sync_plan.clone() else { return }
+            if plan.items.is_empty() {
+                let _ = s.toasts.push(.Info, "Backup up to date", "All ${plan.unchanged_count} files already match your Mac backup.", 3500u32, true)
+                return
+            }
+            begin_transfer(mut s, plan.items.len(), plan.total_copy_bytes, plan.items[0].rel_path)
+            s.pending_actions.push(.StartBackup { plan })
+        }
+        .StartDrain => {
+            // The sheet stays: it turns into the progress view, then into the receipt.
+            if s.progress.active { return }
+            s.drain_plan = compute_drain_plan(s.catalog.view_of())
+            if s.drain_plan.items.is_empty() { return }
+            let first = s.drain_plan.items[0].filename.clone()
+            begin_transfer(mut s, s.drain_plan.items.len(), s.drain_plan.total_bytes, first)
+            s.pending_actions.push(.StartDownload {
+                items: s.drain_plan.items.clone()
+                dest_dir: s.dest_dir.clone()
+                organize_by_date: s.organize_by_date
+                policy: s.conflict_policy
+                skip_journal: true
+            })
+        }
+        .CopySelectedToMac => {
+            s.menu = .None
+            if s.progress.active { return }
+            let files = selected_file_objects(s)
+            if files.is_empty() {
+                let _ = s.toasts.push(.Info, "No files selected", "Select one or more files to copy.", 3000u32, true)
+                return
+            }
+            let total: u64 = 0u64
+            for i in 0..files.len() {
+                if !files[i].size_unknown { total += files[i].size }
+            }
+            begin_transfer(mut s, files.len(), total, files[0].filename)
+            s.pending_actions.push(.StartDownload {
+                items: move files
+                dest_dir: s.dest_dir.clone()
+                organize_by_date: false
+                policy: s.conflict_policy
+                skip_journal: false
+            })
+        }
+        .SendFilesToPhone => {
+            if s.conn is .Connected { .. } {
+                let sid = if s.active_storage != 0u32 {
+                    s.active_storage
+                } else if !s.storages.is_empty() {
+                    s.storages[0].storage_id
+                } else {
+                    return
+                }
+                let parent = if s.nav is .Storage { .. } { current_folder_handle(s) } else { ptp.HANDLE_ROOT }
+                s.pending_actions.push(.PickUploadFiles { storage_id: sid, parent })
+            }
+        }
+        .CancelTransfer => {
+            s.pending_actions.push(.CancelTransfer)
+        }
+        .DismissReceipt => {
+            s.receipt = .None
+        }
+        .FinishDrain => {
+            s.modal = .None
+            // After an unplug the welcome screen still has to say what is left.
+            if s.receipt is .Some(r) && !r.disconnected && !s.progress.active { s.receipt = .None }
+        }
+        .OpenFreeSpaceConfirm => {
+            if s.receipt is .Some(r) && !r.verified.is_empty() {
+                s.modal = .FreeSpaceConfirm
+            }
+        }
+        .ConfirmFreeSpace => {
+            s.modal = .None
+            if s.receipt is .Some(r) && !r.verified.is_empty() && r.session_gen == s.session_gen {
+                s.pending_actions.push(.FreeSpace { session_gen: r.session_gen, verified: r.verified.clone() })
+            }
+        }
+        .OpenNewFolderModal => {
+            if !(s.conn is .Connected { .. }) { return }
+            s.menu = .None
+            s.modal_input = "New Folder"
+            s.modal = .NewFolder
+            cmds.focus(name_field_id())
+        }
+        .OpenRenameModal { handle } => {
+            s.menu = .None
+            if s.find_item(handle) is .Some(it) {
+                s.modal_input = it.info.filename.clone()
+                s.modal = .Rename { handle, old_name: it.info.filename }
+                cmds.focus(name_field_id())
+            }
+        }
+        .OpenDeleteSelected => {
+            s.menu = .None
+            if !s.selected.is_empty() {
+                s.modal = .DeleteConfirm { handles: s.selected.clone() }
+            }
+        }
+        .ModalInputChanged { value } => {
+            s.modal_input = value
+        }
+        .SubmitModal => {
+            let cur = std.mem.replace(mut s.modal, Modal.None)
+            match move cur {
+                .NewFolder => {
+                    let clean = transfer.sanitize_filename(s.modal_input)
+                    let sid = if s.active_storage != 0u32 {
+                        s.active_storage
+                    } else if !s.storages.is_empty() {
+                        s.storages[0].storage_id
+                    } else {
+                        0u32
+                    }
+                    if sid != 0u32 {
+                        s.pending_actions.push(.CreateFolder {
+                            session_gen: s.session_gen
+                            storage_id: sid
+                            parent: current_folder_handle(s)
+                            name: clean
+                        })
+                    }
+                }
+                .Rename { handle, .. } => {
+                    let clean = transfer.sanitize_filename(s.modal_input)
+                    s.pending_actions.push(.RenameObject { session_gen: s.session_gen, handle, new_name: clean })
+                }
+                .DeleteConfirm { handles } => {
+                    s.selected.clear()
+                    s.pending_actions.push(.DeleteObjects { session_gen: s.session_gen, handles })
+                }
+                _ => {}
+            }
+        }
+        .CloseModal => {
+            s.modal = .None
+        }
+        .OpenFaultLab => {
+            s.modal = .FaultLab
+        }
+        .ToggleFaultDisconnect => {
+            s.fault_disconnect_mid = !s.fault_disconnect_mid
+            s.pending_actions.push(.UpdateDemoFaults {
+                disconnect_mid: s.fault_disconnect_mid
+                split_headers: s.fault_split_headers
+                no_prop_list: s.fault_no_prop_list
+            })
+        }
+        .ToggleFaultSplitHeaders => {
+            s.fault_split_headers = !s.fault_split_headers
+            s.pending_actions.push(.UpdateDemoFaults {
+                disconnect_mid: s.fault_disconnect_mid
+                split_headers: s.fault_split_headers
+                no_prop_list: s.fault_no_prop_list
+            })
+        }
+        .ToggleFaultNoPropList => {
+            s.fault_no_prop_list = !s.fault_no_prop_list
+            s.pending_actions.push(.UpdateDemoFaults {
+                disconnect_mid: s.fault_disconnect_mid
+                split_headers: s.fault_split_headers
+                no_prop_list: s.fault_no_prop_list
+            })
+        }
+        .CheckForUpdates => {
+            if s.update == .Idle { s.pending_actions.push(.CheckForUpdates) }
+        }
+        .RestartToUpdate => {
+            // A restart would cut a running copy short.
+            if s.update is .Ready { .. } && !s.progress.active { s.restarting = true }
+        }
+        .DismissToast { id } => {
+            let _ = s.toasts.dismiss(id)
+        }
+        .Tick => {
+            let _ = s.toasts.tick(80u32)
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}
+
+/// Applies a background `WorkerEvent` to `AppState` and queues lazy thumbnail requests for visible items.
+pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
+    // The worker drops queued thumbnails when it takes on other work, so ask again for any that
+    // never arrived.
+    let resets_thumbs = !(ev is .Notice { .. }) && !(ev is .UpdateChanged { .. })
+    fold_event(mut s, move ev)
+    refresh_view(mut s)
+    if resets_thumbs { forget_missing_thumbs(mut s) }
+    queue_visible_thumbs(mut s)
+}
+
+/// On the first files from a phone, open on what is new, or on the photos when nothing is.
+priv fn choose_first_view(mut s: AppState) {
+    if s.nav_chosen || s.catalog.is_empty() { return }
+    s.nav_chosen = true
+    go_to(mut s, if s.drain_plan.items.is_empty() { .Photos } else { .New })
+}
+
+priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
+    match move ev {
+        .ConnChanged { state } => {
+            s.loading = false
+            if !(state is .Connected { .. }) { s.progress.active = false }
+            s.conn = move state
+        }
+        .DeviceLoaded { session_gen, conn, storages, catalog, root_items, pref } => {
+            s.loading = catalog.is_empty()
+            s.session_gen = session_gen
+            s.conn = move conn
+            s.storages = move storages
+            if !s.storages.is_empty() {
+                s.active_storage = s.storages[0].storage_id
+            }
+            s.catalog = move catalog
+            s.folder_items = move root_items
+            release_cached_thumbs(mut s)
+            s.receipt = .None
+            s.progress.active = false
+            s.modal = .None
+            s.nav_chosen = false
+            s.nav = .New
+            s.search = ""
+            reset_view(mut s)
+            s.drain_plan = compute_drain_plan(s.catalog.view_of())
+            choose_first_view(mut s)
+            if pref is .Some(pf) {
+                if !pf.dest_dir.is_empty() { s.dest_dir = pf.dest_dir }
+                s.organize_by_date = pf.organize_by_date
+                if !pf.backup_dir.is_empty() { s.backup_dir = pf.backup_dir }
+                s.backup_scope = transfer.SyncScope.from_key(pf.backup_scope)
+            }
+            s.sync_plan = .None
+            s.sync_scanning = false
+        }
+        .BackupScanned { session_gen, plan } => {
+            if session_gen != s.session_gen { return }
+            s.sync_scanning = false
+            s.sync_plan = .Some(move plan)
+        }
+        .FolderListed { session_gen, storage_id, parent: _, items } => {
+            if session_gen != s.session_gen { return }
+            s.loading = false
+            s.active_storage = storage_id
+            s.folder_items = move items
+        }
+        .CatalogUpdated { session_gen, storages, catalog } => {
+            if session_gen != s.session_gen { return }
+            s.loading = false
+            s.storages = move storages
+            s.catalog = move catalog
+            s.drain_plan = compute_drain_plan(s.catalog.view_of())
+            choose_first_view(mut s)
+        }
+        .TransferFinished { receipt } => {
+            if receipt.session_gen != s.session_gen { return }
+            s.progress.active = false
+            if receipt.disconnected {
+                // Transition to disconnected so macOS USB auto-poll resumes immediately!
+                s.conn = .NoDevice
+            }
+            s.selected.clear()
+            s.receipt = .Some(move receipt)
+        }
+        .UploadFinished { uploaded, failed, message } => {
+            s.progress.active = false
+            let tone = if failed == 0u64 { ui.kit.ToastTone.Success } else { ui.kit.ToastTone.Warning }
+            let _ = s.toasts.push(tone, "Upload finished", message, 4500u32, true)
+            let _ = uploaded
+        }
+        .FreeSpaceFinished { deleted, skipped } => {
+            if std.mem.take(mut s.receipt) is .Some(r) {
+                r.verified.clear()
+                s.receipt = .Some(move r)
+            }
+            let detail = if skipped == 0u64 {
+                "Safely removed ${deleted} verified original(s) from phone."
+            } else {
+                "Removed ${deleted} verified original(s); kept ${skipped} whose metadata changed."
+            }
+            let _ = s.toasts.push(.Success, "Space freed on phone", detail, 5000u32, true)
+        }
+        .Notice { tone, title, detail } => {
+            let _ = s.toasts.push(tone, title, detail, 4000u32, true)
+        }
+        .UpdateChanged { state } => {
+            s.update = move state
+        }
+    }
+}
+
+/// Schedules GPU texture release for all cached thumbnails on disconnect/device switch.
+priv fn release_cached_thumbs(mut s: AppState) {
+    s.thumb_ids.for_each { _, img_id =>
+        if !img_id.is_none() {
+            s.pending_release_images.push(img_id)
+        }
+    }
+    s.thumb_ids = Map.new()
+    s.thumb_requested.clear()
+    s.thumb_order.clear()
+}
+
+priv fn forget_missing_thumbs(mut s: AppState) {
+    s.thumb_requested = Set.new()
+    for i in 0..s.thumb_order.len() { let _ = s.thumb_requested.insert(s.thumb_order[i]) }
+}
+
+/// The rows on screen and the declared overscan, as item indices.
+pub fn window_items(s: AppState) -> (u64, u64) {
+    let n = s.items.len()
+    let top = s.scroll_y - OVERSCAN
+    let bottom = s.scroll_y + content_height(s.win_h) + OVERSCAN
+    if s.view_mode == .List {
+        let first = std.num.max<f32>((top - LIST_HEAD) / LIST_ROW, 0.0).to_u64()
+        let last = std.num.max<f32>((bottom - LIST_HEAD) / LIST_ROW + 1.0, 0.0).to_u64()
+        return (std.num.min<u64>(first, n), std.num.min<u64>(last, n))
+    }
+    let flow = current_flow(s)
+    let first = n
+    let last = 0u64
+    for r in 0..flow.rows.len() {
+        let row = flow.rows[r]
+        if row.y + row.h < top || row.y > bottom { continue }
+        if row.kind is .Tiles { from, to } {
+            first = std.num.min<u64>(first, from)
+            last = std.num.max<u64>(last, to)
+        }
+    }
+    (std.num.min<u64>(first, last), last)
+}
+
+/// The grid as it is laid out right now. Shared by drawing, arrow keys and thumbnails.
+pub fn current_flow(s: AppState) -> Flow {
+    let width = content_width(s.win_w, s.inspector_open) - GRID_PAD * 2.0
+    gallery_flow(s.items.view_of(), width, s.sort_by == .DateDesc)
+}
+
+/// Queues thumbnail fetches for the files near the viewport that have none yet.
+pub fn queue_visible_thumbs(mut s: AppState) {
+    if !(s.conn is .Connected { .. }) { return }
+    let (first, last) = window_items(s)
+    let queued: u64 = 0u64
+    for i in first..last {
+        if queued >= 48u64 { break }
+        let handle = s.items[i].info.handle
+        let media = s.items[i].info.is_image() || s.items[i].info.is_video()
+        if media && !s.thumb_requested.contains(handle) {
+            let _ = s.thumb_requested.insert(handle)
+            s.pending_actions.push(.RequestThumb { handle })
+            queued += 1u64
+        }
+    }
+}
+
+priv const THUMBS_KEPT: u64 = 360u64
+
+/// Records an uploaded thumbnail and releases the oldest ones that are far from the viewport.
+pub fn keep_thumb(mut s: AppState, handle: u32, id: ui.ImageId) {
+    if s.thumb_ids.lookup(handle) is .Some(old) && !old.is_none() {
+        s.pending_release_images.push(old)
+    } else {
+        s.thumb_order.push(handle)
+    }
+    s.thumb_ids.insert(handle, id)
+    if s.thumb_order.len() <= THUMBS_KEPT { return }
+    let near: Set<u32> = Set.new()
+    let (first, last) = window_items(s)
+    for i in first..last { let _ = near.insert(s.items[i].info.handle) }
+    let i = 0u64
+    while s.thumb_order.len() > THUMBS_KEPT && i < s.thumb_order.len() {
+        let old = s.thumb_order[i]
+        if near.contains(old) || s.is_selected(old) { i += 1u64; continue }
+        let _ = s.thumb_order.try_remove(i)
+        let _ = s.thumb_requested.remove(old)
+        if s.thumb_ids.lookup(old) is .Some(gone) && !gone.is_none() { s.pending_release_images.push(gone) }
+        let _ = s.thumb_ids.remove(old)
+    }
+}
+
+pub fn current_folder_handle(s: AppState) -> u32 {
+    if s.crumbs.is_empty() {
+        ptp.HANDLE_ROOT
+    } else {
+        s.crumbs[s.crumbs.len() - 1u64].handle
+    }
+}
+
+priv fn find_storage_label(storages: [mtp.StorageInfo], sid: u32) -> str {
+    for i in 0..storages.len() {
+        if storages[i].storage_id == sid { return storages[i].display_name() }
+    }
+    "Storage"
+}
+
+priv fn queue_save_prefs(mut s: AppState) {
+    if s.conn is .Connected { serial, .. } {
+        s.pending_actions.push(.SavePrefs {
+            serial: serial.clone()
+            dest_dir: s.dest_dir.clone()
+            organize_by_date: s.organize_by_date
+            backup_dir: s.backup_dir.clone()
+            backup_scope: s.backup_scope.key()
+        })
+    }
+}

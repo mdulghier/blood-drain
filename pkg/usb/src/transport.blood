@@ -1,0 +1,300 @@
+/// Live USB MTP interface handle and `ptp.BulkPipe` layer over `libusb-1.0`.
+namespace usb
+
+/// Failure opening and claiming a USB MTP interface.
+@derive(Eq, Show)
+pub enum UsbOpenError {
+    NotFound
+    InterfaceBusy
+    PermissionDenied
+    ChargingOnly { pub device: DiscoveredDevice }
+    Io { pub code: i32, pub message: str }
+}
+
+/// Copyable raw handle descriptor passed into `UsbPipe` for per-operation `provide` blocks.
+/// Ownership and teardown of the underlying `libusb_device_handle` stays with `OpenUsbDevice`.
+@derive(Copy, Eq, Show)
+pub struct PipeHandle {
+    pub handle: u64
+    pub ep_in: u8
+    pub ep_out: u8
+    pub max_packet_in: u32
+    pub max_packet_out: u32
+}
+
+/// An opened and claimed USB MTP interface on a physical Android device.
+@derive(Eq, Show)
+pub struct OpenUsbDevice {
+    pub handle: u64
+    pub iface_num: i32
+    pub pipe: PipeHandle
+    pub device: DiscoveredDevice
+}
+
+/// Initializes a `libusb` context and returns its opaque handle (0 on failure).
+pub fn init_context() -> u64 needs { LibUsb } {
+    let ctx: u64 = 0u64
+    let rc = LibUsb.init(mut ctx)
+    if rc != LIBUSB_SUCCESS { 0u64 } else { ctx }
+}
+
+/// Releases a `libusb` context created by `init_context`.
+pub fn exit_context(ctx: u64) needs { LibUsb } {
+    if ctx != 0u64 {
+        LibUsb.exit(ctx)
+    }
+}
+
+/// Releases a retained `libusb_device *` pointer obtained from `scan_candidates_fast`.
+pub fn unref_candidate(dev_ptr: u64) needs { LibUsb } {
+    if dev_ptr != 0u64 {
+        LibUsb.unref_device(dev_ptr)
+    }
+}
+
+/// Opens and claims a retained `libusb_device *` off the main thread (requires ZERO `std.Unsafe`!).
+/// Consumes (unrefs) `dev_ptr` on every exit path.
+pub fn open_device_ref(dev_ptr: u64, target: DiscoveredDevice) -> OpenUsbDevice needs { LibUsb } fails { UsbOpenError } {
+    defer unref_candidate(dev_ptr)
+    if target.status is .ChargingOnly {
+        fail .ChargingOnly { device: target.clone() }
+    }
+    if dev_ptr == 0u64 {
+        fail .NotFound
+    }
+
+    let handle: u64 = 0u64
+    let open_rc = LibUsb.open(dev_ptr, mut handle)
+    if open_rc == LIBUSB_ERROR_ACCESS { fail .PermissionDenied }
+    if open_rc == LIBUSB_ERROR_BUSY { fail .InterfaceBusy }
+    if open_rc != LIBUSB_SUCCESS || handle == 0u64 {
+        fail .Io { code: open_rc, message: error_label(open_rc) }
+    }
+
+    let claim_rc = LibUsb.claim_interface(handle, target.iface_num)
+    if claim_rc != LIBUSB_SUCCESS {
+        LibUsb.close(handle)
+        // On macOS, Darwin's IOKit returns LIBUSB_ERROR_OTHER (-99, "out of resources")
+        // when `ptpcamerad` / Image Capture / Photos holds exclusive ownership of MTP@0!
+        if claim_rc == LIBUSB_ERROR_BUSY || claim_rc == LIBUSB_ERROR_ACCESS || claim_rc == LIBUSB_ERROR_OTHER {
+            fail .InterfaceBusy
+        }
+        fail .Io { code: claim_rc, message: error_label(claim_rc) }
+    }
+
+    if target.alt_setting > 0i32 {
+        let alt_rc = LibUsb.set_interface_alt_setting(handle, target.iface_num, target.alt_setting)
+        if alt_rc != LIBUSB_SUCCESS {
+            let _ = LibUsb.release_interface(handle, target.iface_num)
+            LibUsb.close(handle)
+            fail .Io { code: alt_rc, message: error_label(alt_rc) }
+        }
+    }
+
+    let pipe = PipeHandle {
+        handle
+        ep_in: target.ep_in
+        ep_out: target.ep_out
+        max_packet_in: target.max_packet_in
+        max_packet_out: target.max_packet_out
+    }
+    OpenUsbDevice {
+        handle
+        iface_num: target.iface_num
+        pipe
+        device: target.clone()
+    }
+}
+
+/// Opens and claims the MTP interface for the specified `(bus, address)` discovered device.
+pub fn open_device(ctx: u64, target: DiscoveredDevice) -> OpenUsbDevice needs { LibUsb, std.Unsafe } fails { UsbOpenError } {
+    if target.status is .ChargingOnly {
+        fail .ChargingOnly { device: target.clone() }
+    }
+    if ctx == 0u64 {
+        fail .Io { code: LIBUSB_ERROR_OTHER, message: "libusb context not initialized" }
+    }
+
+    let list_ptr: u64 = 0u64
+    let count = LibUsb.get_device_list(ctx, mut list_ptr)
+    if count <= 0i64 || list_ptr == 0u64 {
+        fail .NotFound
+    }
+    defer LibUsb.free_device_list(list_ptr, 1i32)
+
+    let devs = std.ffi.Ptr.from_raw<u64>(list_ptr)
+    for i in 0..count.to_u64() {
+        let dev = devs.add(i).read()
+        if dev == 0u64 { continue }
+        if LibUsb.get_bus_number(dev) != target.bus || LibUsb.get_device_address(dev) != target.address {
+            continue
+        }
+        let handle: u64 = 0u64
+        let open_rc = LibUsb.open(dev, mut handle)
+        if open_rc == LIBUSB_ERROR_ACCESS { fail .PermissionDenied }
+        if open_rc == LIBUSB_ERROR_BUSY { fail .InterfaceBusy }
+        if open_rc != LIBUSB_SUCCESS || handle == 0u64 {
+            fail .Io { code: open_rc, message: error_label(open_rc) }
+        }
+
+        let claim_rc = LibUsb.claim_interface(handle, target.iface_num)
+        if claim_rc != LIBUSB_SUCCESS {
+            LibUsb.close(handle)
+            if claim_rc == LIBUSB_ERROR_BUSY || claim_rc == LIBUSB_ERROR_ACCESS || claim_rc == LIBUSB_ERROR_OTHER {
+                fail .InterfaceBusy
+            }
+            fail .Io { code: claim_rc, message: error_label(claim_rc) }
+        }
+
+        if target.alt_setting > 0i32 {
+            let alt_rc = LibUsb.set_interface_alt_setting(handle, target.iface_num, target.alt_setting)
+            if alt_rc != LIBUSB_SUCCESS {
+                let _ = LibUsb.release_interface(handle, target.iface_num)
+                LibUsb.close(handle)
+                fail .Io { code: alt_rc, message: error_label(alt_rc) }
+            }
+        }
+
+        let pipe = PipeHandle {
+            handle
+            ep_in: target.ep_in
+            ep_out: target.ep_out
+            max_packet_in: target.max_packet_in
+            max_packet_out: target.max_packet_out
+        }
+        return OpenUsbDevice {
+            handle
+            iface_num: target.iface_num
+            pipe
+            device: target.clone()
+        }
+    }
+    fail .NotFound
+}
+
+/// Releases the claimed MTP interface and closes the `libusb` device handle cleanly.
+pub fn close_device(mut dev: OpenUsbDevice) needs { LibUsb } {
+    if dev.handle != 0u64 {
+        let _ = LibUsb.release_interface(dev.handle, dev.iface_num)
+        LibUsb.close(dev.handle)
+        dev.handle = 0u64
+        dev.pipe.handle = 0u64
+    }
+}
+
+/// Drains any leftover unread Bulk IN packets from a prior interrupted session (e.g. `ptpcamerad`
+/// killed mid-transaction) and clears endpoint halts on both Bulk IN and Bulk OUT.
+pub fn drain_and_clear_pipes(dev: OpenUsbDevice) needs { LibUsb } {
+    if dev.handle == 0u64 { return }
+    let scratch: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    for _ in 0..4 {
+        let transferred: i32 = 0i32
+        let rc = LibUsb.bulk_transfer_in(
+            dev.handle,
+            dev.pipe.ep_in,
+            mut scratch.slice_mut(0u64, 4096u64),
+            4096i32,
+            mut transferred,
+            40u32,
+        )
+        if rc != LIBUSB_SUCCESS || transferred <= 0i32 {
+            break
+        }
+    }
+    let _ = LibUsb.clear_halt(dev.handle, dev.pipe.ep_in)
+    let _ = LibUsb.clear_halt(dev.handle, dev.pipe.ep_out)
+}
+
+/// Sends a USB Still Image Class-Specific Device Reset (`bRequest = 0x66`, USB Still Image §5.2.3)
+/// to ONLY the claimed MTP interface, canceling any wedged MTP transaction on Android's `MtpServer`,
+/// then drains and clears both bulk endpoints.
+pub fn reset_mtp_interface(dev: OpenUsbDevice) needs { LibUsb } {
+    if dev.handle == 0u64 { return }
+    let dummy: [u8; 1] = [0u8]
+    // bmRequestType = 0x21 (Host-to-Device | Class | Interface), bRequest = 0x66 (Device Reset)
+    let _ = LibUsb.control_transfer(
+        dev.handle,
+        0x21u8,
+        0x66u8,
+        0u16,
+        dev.iface_num.to_u16(),
+        mut dummy,
+        0u16,
+        1000u32,
+    )
+    drain_and_clear_pipes(dev)
+}
+
+/// Resets the USB port (`libusb_reset_device`) to restore fresh SuperSpeed endpoint state
+/// WITHOUT sending `CLEAR_FEATURE(ENDPOINT_HALT)` to un-stalled endpoints (which wedges
+/// Google Pixel Tensor/DWC3 `f_ffs` USB 3.2 Bulk OUT pipes on macOS!).
+pub fn reset_usb_device(dev: OpenUsbDevice) -> bool needs { LibUsb } {
+    if dev.handle == 0u64 { return false }
+    LibUsb.reset_device(dev.handle) == LIBUSB_SUCCESS
+}
+
+priv fn map_libusb_err(rc: i32) -> ptp.PtpError {
+    match rc {
+        -4i32 => ptp.PtpError.Disconnected
+        -7i32 => ptp.PtpError.Timeout
+        -9i32 => ptp.PtpError.Stall
+        _ => ptp.PtpError.Transport { code: rc, message: error_label(rc) }
+    }
+}
+
+/// Pure-Blood `ptp.BulkPipe` layer talking directly to a live macOS USB Android phone via `libusb-1.0`.
+pub layer UsbPipe(cfg: PipeHandle): ptp.BulkPipe needs { LibUsb } {
+    fn max_packet_out() -> u32 { cfg.max_packet_out }
+    fn max_packet_in() -> u32 { cfg.max_packet_in }
+
+    fn write_bulk(data: [u8], timeout_ms: u32) -> u64 fails { ptp.PtpError } {
+        if cfg.handle == 0u64 { fail .Disconnected }
+        let transferred: i32 = 0i32
+        // Pass a valid non-NULL buffer with length 0 when emitting an explicit macOS ZLP.
+        let rc = if data.is_empty() {
+            let dummy: [u8; 1] = [0u8]
+            LibUsb.bulk_transfer_out(cfg.handle, cfg.ep_out, dummy, 0i32, mut transferred, timeout_ms)
+        } else {
+            LibUsb.bulk_transfer_out(cfg.handle, cfg.ep_out, data, data.len().to_i32(), mut transferred, timeout_ms)
+        }
+        if rc == LIBUSB_SUCCESS {
+            return if transferred > 0i32 { transferred.to_u64() } else { 0u64 }
+        }
+        if rc == LIBUSB_ERROR_TIMEOUT && transferred > 0i32 {
+            return transferred.to_u64()
+        }
+        fail map_libusb_err(rc)
+    }
+
+    fn read_bulk(mut dst: [u8], timeout_ms: u32) -> u64 fails { ptp.PtpError } {
+        if cfg.handle == 0u64 { fail .Disconnected }
+        let transferred: i32 = 0i32
+        let rc = LibUsb.bulk_transfer_in(
+            cfg.handle,
+            cfg.ep_in,
+            mut dst,
+            dst.len().to_i32(),
+            mut transferred,
+            timeout_ms,
+        )
+        if rc == LIBUSB_SUCCESS {
+            return if transferred > 0i32 { transferred.to_u64() } else { 0u64 }
+        }
+        if rc == LIBUSB_ERROR_TIMEOUT && transferred > 0i32 {
+            return transferred.to_u64()
+        }
+        fail map_libusb_err(rc)
+    }
+
+    fn clear_halt_in() fails { ptp.PtpError } {
+        if cfg.handle == 0u64 { fail .Disconnected }
+        let rc = LibUsb.clear_halt(cfg.handle, cfg.ep_in)
+        if rc != LIBUSB_SUCCESS { fail map_libusb_err(rc) }
+    }
+
+    fn clear_halt_out() fails { ptp.PtpError } {
+        if cfg.handle == 0u64 { fail .Disconnected }
+        let rc = LibUsb.clear_halt(cfg.handle, cfg.ep_out)
+        if rc != LIBUSB_SUCCESS { fail map_libusb_err(rc) }
+    }
+}
