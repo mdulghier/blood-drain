@@ -1,0 +1,246 @@
+/// The USB worker on its own thread against the demo phone, and the rules the main loop steers it by.
+namespace blood_drain
+
+/// Everything the worker says until `done` accepts an event, which is the last one returned.
+priv fn hear_until(w: WorkerHandle, done: (WorkerEvent) -> bool) -> Vec<WorkerEvent> {
+    let heard: Vec<WorkerEvent> = []
+    while true {
+        match w.evt_rx.recv_timeout(20000000000u64) {
+            .Ok(ev) => {
+                let last = done(ev)
+                heard.push(move ev)
+                if last { return heard }
+            }
+            .Err(_) => { assert false; return heard }
+        }
+    }
+    heard
+}
+
+/// The demo phone's 5 GB video, which no test waits for.
+priv fn longest_file(loaded: WorkerEvent) -> mtp.ObjectInfo {
+    let best = mtp.ObjectInfo {}
+    if loaded is .DeviceLoaded { catalog, .. } {
+        for i in 0..catalog.len() { if catalog[i].info.size > best.size { best = catalog[i].info.clone() } }
+    }
+    assert best.size > 1000000000u64
+    best
+}
+
+/// Starts copying `item` and returns once some of it has arrived.
+priv fn copy_partly(w: WorkerHandle, session_gen: u64, item: mtp.ObjectInfo, dest_dir: str) needs { std.sys.Clock } {
+    w.cancel.with { a => a.store(false, .SeqCst) }
+    assert w.tell(.StartDownload { session_gen, items: [item.clone()], dest_dir: dest_dir.clone(), organize_by_date: false, policy: .Rename, skip_journal: false })
+    let deadline = std.sys.Clock.now() + 20000000000u64
+    while (w.progress.with_mutex { p => p.file_bytes == 0u64 }) {
+        assert std.sys.Clock.now() < deadline
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "after Stop the phone counts as newly connected, and old handles delete nothing" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.Threads.Live, usb.LibUsb } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Some(w) = spawn_worker(dir.join("journal.json")?, "", true) else { assert false; return }
+        defer w.stop()
+        let first = hear_until(w) { ev => ev is .DeviceLoaded { .. } }
+        let video = longest_file(first[first.len() - 1u64])
+
+        copy_partly(w, 1u64, video, dir.join("out")?)
+        w.cancel.with { a => a.store(true, .SeqCst) }
+        let heard = hear_until(w) { ev => ev is .DeviceLoaded { .. } }
+        assert heard.len() == 2u64
+        assert heard[0] is .TransferFinished { receipt } && receipt.session_gen == 1u64 && receipt.cancelled
+        assert heard[1] is .DeviceLoaded { session_gen, .. } && session_gen == 2u64
+
+        assert w.tell(.DeleteObjects { session_gen: 1u64, handles: [video.handle] })
+        assert w.tell(.StartDownload { session_gen: 1u64, items: [video.clone()], dest_dir: dir.join("out")?, organize_by_date: false, policy: .Rename, skip_journal: false })
+        assert w.tell(.RefreshCatalog)
+        let after = hear_until(w) { ev => ev is .CatalogUpdated { .. } }
+        after.retain { ev => !(ev is .IndexProgress { .. }) }
+        assert after.len() == 3u64 && after[0] is .Notice { .. } && after[1] is .Notice { .. }
+        assert after[2] is .CatalogUpdated { catalog, .. } && catalog.any { it => it.info.handle == video.handle }
+    } }
+}
+
+test "ejecting stops a running copy and does not read the phone again" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.Threads.Live, usb.LibUsb } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Some(w) = spawn_worker(dir.join("journal.json")?, "", true) else { assert false; return }
+        defer w.stop()
+        let first = hear_until(w) { ev => ev is .DeviceLoaded { .. } }
+        copy_partly(w, 1u64, longest_file(first[first.len() - 1u64]), dir.join("out")?)
+
+        assert w.let_go(.Disconnect)
+        let heard = hear_until(w) { ev => ev is .ConnChanged { .. } }
+        assert heard.len() == 2u64
+        assert heard[0] is .TransferFinished { receipt } && receipt.cancelled
+        assert heard[1] is .ConnChanged { state } && state == .NoDevice
+    } }
+}
+
+test "an upload that breaks off ends the batch and reconnects, one that never started does not" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.Threads.Live, usb.LibUsb } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let good = dir.join("note.txt")?
+        std.sys.Fs.write_atomic(good, b"hello")?
+        let .Some(w) = spawn_worker(dir.join("journal.json")?, "", true) else { assert false; return }
+        defer w.stop()
+        let first = hear_until(w) { ev => ev is .DeviceLoaded { .. } }
+        let sid = longest_file(first[first.len() - 1u64]).storage_id
+
+        assert w.tell(.UploadFiles { session_gen: 1u64, paths: [dir.join("missing.txt")?, good.clone()], storage_id: sid, parent: ptp.HANDLE_ROOT })
+        let skipped = hear_until(w) { ev => ev is .CatalogUpdated { .. } | .DeviceLoaded { .. } }
+        assert skipped[0] is .UploadFinished { uploaded, failed, .. } && uploaded == 1u64 && failed == 1u64
+        assert skipped[skipped.len() - 1u64] is .CatalogUpdated { .. }
+
+        // A folder opens and has a size, but reading it fails once the phone expects its content.
+        assert w.tell(.UploadFiles { session_gen: 1u64, paths: [dir.path(), good.clone()], storage_id: sid, parent: ptp.HANDLE_ROOT })
+        let broken = hear_until(w) { ev => ev is .CatalogUpdated { .. } | .DeviceLoaded { .. } }
+        assert broken[0] is .UploadFinished { uploaded, failed, .. } && uploaded == 0u64 && failed == 1u64
+        assert broken[broken.len() - 1u64] is .DeviceLoaded { session_gen, .. } && session_gen == 2u64
+    } }
+}
+
+/// What the tests below need to call into the worker without its thread.
+linear struct Bench {
+    phone: std.sync.Shared<std.sync.Mutex<demo.Responder>>
+    events: std.sync.Channel<WorkerEvent>
+    evt_tx: std.sync.Sink<WorkerEvent>
+    thumbs: std.sync.Channel<DecodedThumb>
+    errands: Errands
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    quit: std.sync.Shared<std.sync.Atomic<bool>>
+    progress: std.sync.Shared<std.sync.Mutex<transfer.ProgressSnapshot>>
+}
+
+priv fn Bench.new() -> Bench {
+    let events = std.sync.Channel.new<WorkerEvent>(256u64)
+    let evt_tx = events.sink()
+    let thumbs = std.sync.Channel.new<DecodedThumb>(4u64)
+    let errands = Errands { reads: std.sync.Channel.new<ReadReq>(1u64), wants: std.sync.Shared.new_mutex(WantList {}), thumb_tx: thumbs.sink(), cache_dir: "", folder: "" }
+    Bench {
+        phone: std.sync.Shared.new_mutex(demo.Responder.pixel_demo()), events: move events, evt_tx: move evt_tx, thumbs: move thumbs, errands: move errands
+        cancel: std.sync.Shared.new_atomic(false), quit: std.sync.Shared.new_atomic(false), progress: std.sync.Shared.new_mutex(transfer.ProgressSnapshot {})
+    }
+}
+
+priv fn Bench.release(move b: Bench) {
+    let Bench { phone, events, evt_tx, thumbs, errands, cancel, quit, progress } = move b
+    errands.release()
+    std.sync.Shared.release_mutex(move phone)
+    std.sync.Sink.release(move evt_tx)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move thumbs)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move quit)
+    std.sync.Shared.release_mutex(move progress)
+}
+
+test "a phone that does not come back after a broken copy is reported as gone" {
+    provide { std.Unsafe } { provide { std.sys.Host, usb.LibUsb } {
+        let b = Bench.new()
+        defer b.release()
+        b.phone.with_mutex { mut r => r.faults.busy_next_cmd = true }
+        let backend = ActiveBackend.Demo
+        let session = mtp.Session {}
+        let storages: Vec<mtp.StorageInfo> = []
+        let serial = ""
+        let session_gen = 4u64
+        let open_folder: Option<(u32, u32)> = .None
+        resync_session(mut backend, mut session, mut storages, mut serial, mut session_gen, mut open_folder, transfer.Journal.empty(), b.phone.share(), b.quit, b.errands, b.evt_tx)
+        assert backend is .None && session_gen == 5u64
+        let told: Vec<WorkerEvent> = []
+        let _ = b.events.drain(mut told)
+        assert told.len() == 1u64 && told[0] is .ConnChanged { state } && state == .NoDevice
+    } }
+}
+
+test "quitting ends a delete before the next file, and the count says so" {
+    provide { std.sys.Host } {
+        let b = Bench.new()
+        defer b.release()
+        b.quit.with { a => a.store(true, .SeqCst) }
+        provide { demo.DemoPipe(b.phone.share()) } {
+            let session = mtp.Session.open()?
+            let storages = session.get_storages()?
+            let before = b.phone.with_mutex { r => r.objects.len() }
+            let handles = b.phone.with_mutex { r => [o.info.handle for o in r.objects if !o.info.is_folder()] }
+            let open_folder: Option<(u32, u32)> = .None
+            let journal = transfer.Journal.empty()
+            let _ = handle_session_cmd(.DeleteObjects { session_gen: 1u64, handles: handles.clone() }, 1u64, mut session, mut storages, "serial", mut open_folder, mut journal, "", b.cancel, b.quit, b.progress, b.errands, b.evt_tx)
+            assert b.phone.with_mutex { r => r.objects.len() } == before
+            let told: Vec<WorkerEvent> = []
+            let _ = b.events.drain(mut told)
+            assert told[0] is .Notice { title, .. } && title == "Removed 0 of ${handles.len()} item(s) from phone"
+        }
+    }
+}
+
+test "the command queue takes everything without waiting, and wake-ups use one place in it" {
+    let queue = command_queue()
+    defer std.sync.Channel.release(move queue)
+    let cmds = queue.sink()
+    defer std.sync.Sink.release(move cmds)
+    let poker = Poker.new(cmds)
+    defer poker.release()
+    for _ in 0..1000u64 { poker.poke() }
+    assert queue.len() == 1u64
+    for _ in 0..1000u64 { assert cmds.try_send(.RefreshCatalog).is_ok() }
+
+    // Once the worker took it, the next one counts again.
+    assert queue.try_recv() is .Ok(.Poke)
+    heard_poke(poker.waiting)
+    poker.poke()
+    assert queue.len() == 1001u64
+}
+
+test "a stopped copy keeps its receipt when the phone is read again, but frees nothing with it" {
+    let s = build_demo_snapshot("grid")
+    s.session_gen = 1u64
+    s.modal = .DrainReview
+    let copied = transfer.VerifiedOrigin { handle: 108u32, filename: "a.jpg", size: 1u64, dest_path: "/tmp/a.jpg", digest_hex: "" }
+    apply_worker_event(mut s, .TransferFinished { receipt: transfer.TransferReceipt { session_gen: 1u64, copied_count: 1u64, cancelled: true, needs_resync: true, verified: [copied] } })
+    apply_worker_event(mut s, .DeviceLoaded { session_gen: 2u64, conn: s.conn.clone(), storages: s.storages.clone(), catalog: s.catalog.clone(), root_items: [], pref: .None })
+    assert s.modal == .DrainReview && s.receipt is .Some(r) && r.copied_count == 1u64 && !can_free_space(s, r)
+    s.pending_actions.clear()
+    let cmds = ui.Cmds.new<Msg>()
+    update_state(mut s, .ConfirmFreeSpace, mut cmds)
+    for i in 0..s.pending_actions.len() { assert !(s.pending_actions[i] is .FreeSpace { .. }) }
+
+    // A question about files of the old connection does not survive it.
+    s.modal = .DeleteConfirm { handles: [108u32] }
+    apply_worker_event(mut s, .DeviceLoaded { session_gen: 3u64, conn: s.conn.clone(), storages: s.storages.clone(), catalog: s.catalog.clone(), root_items: [], pref: .None })
+    assert s.modal == .None
+}
+
+test "the dock badge goes with any transfer that ends, and an ejected phone shows no progress" {
+    assert ends_transfer(.TransferFinished { receipt: transfer.TransferReceipt { session_gen: 99u64 } })
+    assert ends_transfer(.UploadFinished { uploaded: 1u64, failed: 0u64, message: "" })
+    assert ends_transfer(.ConnChanged { state: .NoDevice })
+    assert !ends_transfer(.IndexProgress { session_gen: 1u64, done: 1u64, total: 2u64 })
+    let s = build_demo_snapshot("grid")
+    let snap = transfer.ProgressSnapshot { active: true }
+    assert shows_progress(s, snap)
+    s.conn = .NoDevice
+    assert !shows_progress(s, snap)
+}
+
+test "a phone that cannot be opened is tried less and less often, and reported once" {
+    let second = 1000000000u64
+    let r = OpenRetry {}
+    assert r.is_due(0u64) && !r.was_told(7u64)
+    let now = 0u64
+    for pause in [3u64, 6u64, 12u64, 24u64, 30u64, 30u64] {
+        r.failed(7u64, now)
+        assert !r.is_due(now + pause * second - 1u64) && r.is_due(now + pause * second)
+        assert r.was_told(7u64) && !r.was_told(8u64)
+        now += pause * second
+    }
+    // Another device starts over.
+    r.failed(8u64, now)
+    assert r.is_due(now + 3u64 * second)
+}

@@ -86,7 +86,7 @@ priv fn draw_palette_row(s: AppState, row: PaletteRow, ix: u64, p: Palette, mut 
         radius: 9.0, corners: .Squircle, pad: ui.Insets { left: 11.0, right: 10.0 }
     })
     v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: PALETTE_ROW }, align: .Center, gap: 11.0, style: st }) { mut v =>
-        v.on_click(row.msg.clone())
+        v.on_click(.Choose { msg: row.msg.clone() })
         v.describe_label(row.title)
         let shown = false
         if row.handle is .Some(h) && s.find_item(h) is .Some(it) {

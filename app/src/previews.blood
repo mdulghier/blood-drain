@@ -54,7 +54,7 @@ pub fn spawn_previewer(worker: WorkerHandle, server: StreamServer) -> Option<Pre
     let still_rx = std.sync.Channel.new<ReadyStill>(4u64)
     let args = PreviewArgs {
         wants: wants.share(), pokes: move pokes, still_tx: still_rx.sink(), thumb_tx: worker.thumb_rx.sink()
-        link: PhoneLink { reads: worker.read_tx.share(), cmds: worker.cmd_tx.share() }
+        link: PhoneLink { reads: worker.read_tx.share(), poker: worker.poker.share() }
         streams: server.streams.share(), port: server.port
     }
     let started = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("blood-drain-preview") }) { move a => make_previews(move a) }

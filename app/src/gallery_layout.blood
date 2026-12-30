@@ -229,7 +229,11 @@ pub fn friendly_date(raw: str, today: u64) -> str {
     if stamp == 0u64 { return "—" }
     let title = day_title(stamp, today)
     if raw.len() < 13u64 || raw.byte(8u64) != 'T' { return title }
-    let hh: view str = raw[9u64..11u64]
-    let mm: view str = raw[11u64..13u64]
-    "${title}, ${hh.to_owned()}:${mm.to_owned()}"
+    let time = 0u64
+    for i in 9u64..13u64 {
+        if !std.text.is_ascii_digit(raw.byte(i)) { return title }
+        time = time * 10u64 + (raw.byte(i) - '0').to_u64()
+    }
+    if time / 100u64 > 23u64 || time % 100u64 > 59u64 { return title }
+    "${title}, ${pad2(time / 100u64)}:${pad2(time % 100u64)}"
 }

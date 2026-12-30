@@ -29,19 +29,19 @@ linear struct ServerArgs {
 /// How other threads reach the phone.
 pub linear struct PhoneLink {
     pub reads: std.sync.Sink<ReadReq>
-    pub cmds: std.sync.Sink<WorkerCmd>
+    pub poker: Poker
 }
 
-pub fn PhoneLink.share(l: PhoneLink) -> PhoneLink { PhoneLink { reads: l.reads.share(), cmds: l.cmds.share() } }
+pub fn PhoneLink.share(l: PhoneLink) -> PhoneLink { PhoneLink { reads: l.reads.share(), poker: l.poker.share() } }
 
 pub fn PhoneLink.release(move l: PhoneLink) {
-    let PhoneLink { reads, cmds } = move l
+    let PhoneLink { reads, poker } = move l
     std.sync.Sink.release(move reads)
-    std.sync.Sink.release(move cmds)
+    poker.release()
 }
 
 pub fn PhoneLink.read(l: PhoneLink, session_gen: u64, handle: u32, offset: u64, len: u32) -> Option<Vec<u8>> {
-    read_phone(l.reads, l.cmds, session_gen, handle, offset, len)
+    read_phone(l.reads, l.poker,session_gen, handle, offset, len)
 }
 
 /// What the player is told a file is. Empty for formats it cannot play.

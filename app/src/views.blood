@@ -284,7 +284,7 @@ priv fn menu_item(mut v: ui.View<Msg>, key: str, icon: str, label: str, hint: st
         radius: 6.0, corners: .Squircle, pad: ui.Insets { left: 6.0, right: 9.0 }
     })
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0, style: st }) { mut v =>
-        v.on_click(move msg)
+        v.on_click(.Choose { msg })
         v.describe_label(label)
         // Rows without an icon keep its place, so labels line up under a checkmark.
         icon_mark(mut v, "icon", if icon.is_empty() { "checkmark" } else { icon }, 20.0, if icon.is_empty() { ui.Color.clear() } else if danger { p.danger } else { p.text2 })
@@ -367,12 +367,13 @@ priv fn sort_item(mut v: ui.View<Msg>, key: str, label: str, sort: SortBy, curre
 
 priv fn file_menu(s: AppState, handle: u32, p: Palette, mut v: ui.View<Msg>) {
     let .Some(it) = s.find_item(handle) else { return }
-    let many = s.selected.len() > 1u64
+    let many = selected_items(s).len() > 1u64
+    let (files, _) = selection_stats(s)
     if it.info.is_folder() && !many {
         menu_item(mut v, "open", "folder", "Open", "⏎", false, p, .OpenItem { handle })
     } else {
-        if !s.progress.active {
-            menu_item(mut v, "copy", "arrow.down", if many { "Copy ${s.selected.len()} to Mac" } else { "Copy to Mac" }, "⏎", false, p, .CopySelectedToMac)
+        if !s.progress.active && files > 0u64 {
+            menu_item(mut v, "copy", "arrow.down", if many { "Copy ${files} to Mac" } else { "Copy to Mac" }, "⏎", false, p, .CopySelectedToMac)
         }
         if !many {
             menu_item(mut v, "look", "eye", "Preview", "Space", false, p, .OpenPreview { handle })

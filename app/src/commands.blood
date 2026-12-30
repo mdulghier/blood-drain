@@ -43,8 +43,10 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
         rows.push(act("Open the demo phone", "iphone", [], .ConnectDemo))
         rows.push(act(if s.dark { "Use light appearance" } else { "Use dark appearance" }, if s.dark { "sun.max" } else { "moon" }, ["⇧", "⌘", "L"], .ToggleTheme))
         push_update_command(mut rows, s)
+        rows.push(act("Quit Blood Drain", "power", ["⌘", "Q"], .Quit))
         return rows
     }
+    let picked = selected_items(s)
     let (count, bytes) = selection_stats(s)
     if s.progress.active {
         rows.push(act("Stop the transfer", "stop.fill", [], .CancelTransfer))
@@ -60,13 +62,19 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
             rows.push(move drain)
         }
     }
-    if count == 1u64 && s.selected.len() == 1u64 {
-        rows.push(act("Preview", "eye", ["Space"], .OpenPreview { handle: s.selected[0] }))
-        rows.push(act("Rename…", "pencil", [], .OpenRenameModal { handle: s.selected[0] }))
+    if picked.len() == 1u64 {
+        let handle = picked[0].info.handle
+        rows.push(if picked[0].info.is_folder() { act("Open folder", "folder", ["⏎"], .OpenItem { handle }) } else { act("Preview", "eye", ["Space"], .OpenPreview { handle }) })
+        rows.push(act("Rename…", "pencil", [], .OpenRenameModal { handle }))
     }
-    if !s.selected.is_empty() {
+    if !picked.is_empty() {
         rows.push(act("Delete from phone…", "trash", ["⌘", "⌫"], .OpenDeleteSelected))
+        rows.push(act("Deselect", "xmark", [], .ClickAway))
     }
+    if (s.items.any { it => !it.info.is_folder() }) { rows.push(act("Select all files", "checkmark", ["⌘", "A"], .SelectAll)) }
+    // The field is behind the preview, and not there yet while the phone is being opened.
+    if s.preview.is_none() && !s.opening { rows.push(act("Search files", "magnifyingglass", ["⌘", "F"], .FocusSearch)) }
+    if s.receipt is .Some(r) && can_free_space(s, r) { rows.push(act("Free up space…", "trash", [], .OpenFreeSpaceConfirm)) }
     rows.push(act("Back up folders…", "arrow.triangle.2.circlepath", ["⌘", "B"], .OpenBackupModal))
     rows.push(act("Send files to phone…", "arrow.up", ["⌘", "U"], .SendFilesToPhone))
     if s.nav is .Storage { .. } {
@@ -74,8 +82,16 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
     }
     rows.push(act("Show Mac folder in Finder", "folder", [], .RevealDestInFinder))
     rows.push(act("Change Mac folder…", "folder.badge.gearshape", [], .PickDestFolder))
+    if !s.backup_dir.is_empty() { rows.push(act("Show backup in Finder", "folder", [], .RevealBackupInFinder)) }
+    rows.push(act("Change backup folder…", "folder.badge.gearshape", [], .PickBackupFolder))
     push_update_command(mut rows, s)
 
+    if s.nav is .Storage { .. } && s.crumbs.len() > 1u64 {
+        let up = act("Parent folder", "arrow.up", ["⌘", "↑"], .GoParent)
+        up.group = "Go to"
+        up.detail = s.crumbs[s.crumbs.len() - 2u64].name.clone()
+        rows.push(move up)
+    }
     let sections = library()
     for i in 0..7u64 {
         rows.push(PaletteRow {
@@ -106,10 +122,39 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
         row.group = "View and phone"
         rows.push(move row)
     }
+    let sorts: [(str, SortBy); 4] = [("Sort by newest first", .DateDesc), ("Sort by name", .NameAsc), ("Sort by largest first", .SizeDesc), ("Sort by kind", .KindAsc)]
+    for i in 0..4u64 {
+        if s.sort_by == sorts[i].1 { continue }
+        let row = act(sorts[i].0, "arrow.up.arrow.down", [], .SetSort { sort: sorts[i].1 })
+        row.group = "View and phone"
+        rows.push(move row)
+    }
     if is_demo {
         let lab = act("Simulate USB faults…", "bolt", [], .OpenFaultLab)
         lab.group = "View and phone"
         rows.push(move lab)
+    }
+    let quit = act("Quit Blood Drain", "power", ["⌘", "Q"], .Quit)
+    quit.group = "View and phone"
+    rows.push(move quit)
+
+    // Each one says what it changes to, and beside it what holds now.
+    let (taken, now) = match s.conflict_policy {
+        .Rename => ("When a name is taken, skip the file", "Now keeps both")
+        .Skip => ("When a name is taken, replace the file on the Mac", "Now skips")
+        .Overwrite => ("When a name is taken, keep both files", "Now replaces")
+    }
+    let media = s.backup_scope == .MediaOnly
+    let settings: [PaletteRow; 3] = [
+        act(if s.organize_by_date { "Drain into one folder" } else { "Drain into folders by month" }, "folder", [], .ToggleOrganizeByDate),
+        act(taken, "square.stack", [], .CycleConflictPolicy),
+        act(if media { "Back up every folder" } else { "Back up photos and videos only" }, "arrow.triangle.2.circlepath", [], .SetBackupScope { scope: if media { .AllUserFolders } else { .MediaOnly } }),
+    ]
+    for i in 0..3u64 {
+        let row = settings[i].clone()
+        row.group = "Settings"
+        if i == 1u64 { row.detail = now.clone() }
+        rows.push(move row)
     }
     rows
 }

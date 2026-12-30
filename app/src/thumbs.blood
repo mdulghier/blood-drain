@@ -110,7 +110,7 @@ linear struct ThumbReaderArgs {
     wants: std.sync.Shared<std.sync.Mutex<WantList>>
     pokes: std.sync.Channel<bool>
     phone_wants: std.sync.Shared<std.sync.Mutex<WantList>>
-    cmds: std.sync.Sink<WorkerCmd>
+    poker: Poker
     thumb_tx: std.sync.Sink<DecodedThumb>
 }
 
@@ -121,7 +121,7 @@ pub fn spawn_thumb_reader(worker: WorkerHandle) -> Option<ThumbReader> needs { s
     let poke = pokes.sink()
     let args = ThumbReaderArgs {
         wants: wants.share(), pokes: move pokes, phone_wants: worker.phone_wants.share()
-        cmds: worker.cmd_tx.share(), thumb_tx: worker.thumb_rx.sink()
+        poker: worker.poker.share(), thumb_tx: worker.thumb_rx.sink()
     }
     let started = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("blood-drain-thumbs") }) { move a => read_thumbs(move a) }
     match move started {
@@ -149,11 +149,11 @@ pub fn ThumbReader.stop(move r: ThumbReader) {
 }
 
 priv fn end_thumb_reader(move a: ThumbReaderArgs) {
-    let ThumbReaderArgs { wants, pokes, phone_wants, cmds, thumb_tx } = move a
+    let ThumbReaderArgs { wants, pokes, phone_wants, poker, thumb_tx } = move a
     std.sync.Shared.release_mutex(move wants)
     std.sync.Channel.release(move pokes)
     std.sync.Shared.release_mutex(move phone_wants)
-    std.sync.Sink.release(move cmds)
+    poker.release()
     std.sync.Sink.release(move thumb_tx)
 }
 
@@ -177,6 +177,6 @@ priv fn read_thumbs(move a: ThumbReaderArgs) needs { std.sys.Fs } {
         }
         if stale { continue }
         a.phone_wants.with_mutex { mut w => w = WantList { turn, session_gen, items: move missing } }
-        let _ = a.cmds.try_send(.Poke)
+        a.poker.poke()
     }
 }

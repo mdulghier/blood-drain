@@ -45,7 +45,7 @@ priv fn draw_sheets(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 sheet_actions(mut v, "Cancel", "Delete", true, p, .CloseModal, .SubmitModal)
             }
         }
-        .NewFolder => name_sheet(s, "New folder", "Create", p, mut v)
+        .NewFolder { .. } => name_sheet(s, "New folder", "Create", p, mut v)
         .Rename { .. } => name_sheet(s, "Rename", "Rename", p, mut v)
         .FaultLab => sheet(mut v, 420.0, 22.0, p, .CloseModal) { mut v =>
             sheet_text(mut v, "Simulate USB faults", "The demo phone speaks the real protocol, so these run the same recovery code as a flaky cable.", p)

@@ -7,13 +7,15 @@ namespace blood_drain
 /// Commands sent from UI thread -> background USB/MTP worker.
 @derive(Eq, Show)
 pub enum WorkerCmd {
-    OpenUsbCandidate { pub dev_ptr: u64, pub info: usb.DiscoveredDevice, pub release_ptpcamerad: bool }
+    /// `quiet` when opening this very device failed before and the user was already told.
+    OpenUsbCandidate { pub dev_ptr: u64, pub info: usb.DiscoveredDevice, pub release_ptpcamerad: bool, pub quiet: bool }
     ConnectDemo
     Disconnect
     ReconnectDemo
-    BrowseFolder { pub storage_id: u32, pub parent: u32 }
+    BrowseFolder { pub session_gen: u64, pub storage_id: u32, pub parent: u32 }
     RefreshCatalog
     StartDownload {
+        pub session_gen: u64
         pub items: Vec<mtp.ObjectInfo>
         pub dest_dir: str
         pub organize_by_date: bool
@@ -21,8 +23,8 @@ pub enum WorkerCmd {
         pub skip_journal: bool
     }
     ScanBackup { pub backup_dir: str, pub scope: transfer.SyncScope }
-    RunBackup { pub plan: transfer.SyncPlan }
-    UploadFiles { pub paths: Vec<str>, pub storage_id: u32, pub parent: u32 }
+    RunBackup { pub session_gen: u64, pub plan: transfer.SyncPlan }
+    UploadFiles { pub session_gen: u64, pub paths: Vec<str>, pub storage_id: u32, pub parent: u32 }
     CreateFolder { pub session_gen: u64, pub storage_id: u32, pub parent: u32, pub name: str }
     RenameObject { pub session_gen: u64, pub handle: u32, pub new_name: str }
     DeleteObjects { pub session_gen: u64, pub handles: Vec<u32> }
@@ -32,6 +34,21 @@ pub enum WorkerCmd {
     Poke
     SavePrefs { pub serial: str, pub dest_dir: str, pub organize_by_date: bool, pub backup_dir: str, pub backup_scope: str }
     Shutdown
+}
+
+/// The connection whose file handles the command names. They mean other files on any later one.
+priv fn WorkerCmd.made_for(c: WorkerCmd) -> Option<u64> {
+    match c {
+        .BrowseFolder { session_gen, .. } | .StartDownload { session_gen, .. } | .RunBackup { session_gen, .. }
+        | .UploadFiles { session_gen, .. } | .CreateFolder { session_gen, .. } | .RenameObject { session_gen, .. }
+        | .DeleteObjects { session_gen, .. } | .FreeSpace { session_gen, .. } => .Some(session_gen)
+        _ => .None
+    }
+}
+
+/// Commands that end the current connection.
+priv fn WorkerCmd.lets_go(c: WorkerCmd) -> bool {
+    c is .OpenUsbCandidate { .. } | .ConnectDemo | .Disconnect | .ReconnectDemo | .Shutdown
 }
 
 /// Events sent from background worker -> UI thread.
@@ -72,9 +89,42 @@ pub linear struct ReadReq {
     pub reply: std.sync.Sink<Vec<u8>>
 }
 
+/// The worker's command queue. It has no limit, so the window never waits for a busy worker. Only what
+/// the user does goes in, and wake-ups, of which `Poker` leaves one at most.
+pub fn command_queue() -> std.sync.Channel<WorkerCmd> { std.sync.Channel.unbounded<WorkerCmd>() }
+
+/// Wakes the worker for reads and thumbnails. However many threads ask during a long copy, one
+/// wake-up waits in the queue.
+pub linear struct Poker {
+    cmds: std.sync.Sink<WorkerCmd>
+    waiting: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn Poker.new(cmds: std.sync.Sink<WorkerCmd>) -> Poker {
+    Poker { cmds: cmds.share(), waiting: std.sync.Shared.new_atomic(false) }
+}
+
+pub fn Poker.share(p: Poker) -> Poker { Poker { cmds: p.cmds.share(), waiting: p.waiting.share() } }
+
+pub fn Poker.release(move p: Poker) {
+    let Poker { cmds, waiting } = move p
+    std.sync.Sink.release(move cmds)
+    std.sync.Shared.release_atomic(move waiting)
+}
+
+pub fn Poker.poke(p: Poker) {
+    let (_, first) = p.waiting.with { a => a.compare_exchange(false, true, .SeqCst, .SeqCst) }
+    if first && p.cmds.try_send(.Poke) is .Err(_) { heard_poke(p.waiting) }
+}
+
+/// The worker took the wake-up. Before it looks for work, so that nothing asked for since is missed.
+priv fn heard_poke(waiting: std.sync.Shared<std.sync.Atomic<bool>>) {
+    waiting.with { a => a.store(false, .SeqCst) }
+}
+
 /// Asks the worker for part of a file and waits. `.None` when the phone is gone or refuses.
 pub fn read_phone(
-    reads: std.sync.Sink<ReadReq>, cmds: std.sync.Sink<WorkerCmd>,
+    reads: std.sync.Sink<ReadReq>, poker: Poker,
     session_gen: u64, handle: u32, offset: u64, len: u32,
 ) -> Option<Vec<u8>> {
     let answer = std.sync.Channel.new<Vec<u8>>(1u64)
@@ -83,7 +133,7 @@ pub fn read_phone(
         drop_read(match move e { .Full { item } => move item, .Closed { item } => move item })
         return .None
     }
-    let _ = cmds.try_send(.Poke)
+    poker.poke()
     try { .Some(answer.recv()?) } catch { _ => .None }
 }
 
@@ -151,6 +201,7 @@ priv fn Errands.run(e: Errands, mut session: mtp.Session, session_gen: u64, evt_
 /// Main-thread handle to the background worker.
 pub linear struct WorkerHandle {
     pub cmd_tx: std.sync.Sink<WorkerCmd>
+    pub poker: Poker
     pub read_tx: std.sync.Sink<ReadReq>
     /// Thumbnails that are not in the cache, for the phone to deliver.
     pub phone_wants: std.sync.Shared<std.sync.Mutex<WantList>>
@@ -166,6 +217,17 @@ priv fn is_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     flag.with { a => a.load(.Relaxed) }
 }
 
+/// Queues a command without ever waiting. False when the worker is gone.
+pub fn WorkerHandle.tell(w: WorkerHandle, move cmd: WorkerCmd) -> bool { w.cmd_tx.try_send(move cmd).is_ok() }
+
+/// Queues a command that ends the connection, and stops a running copy for it. The flag comes second:
+/// once the copy has ended the worker has to find the command, or it would bring the phone back first.
+pub fn WorkerHandle.let_go(w: WorkerHandle, move cmd: WorkerCmd) -> bool {
+    let sent = w.tell(move cmd)
+    w.cancel.with { a => a.store(true, .SeqCst) }
+    sent
+}
+
 /// Signals the background worker to abort in-flight work and start unwinding immediately
 /// (non-blocking, safe to call right when Quit is triggered before closing the window).
 pub fn WorkerHandle.request_shutdown(w: WorkerHandle) {
@@ -179,12 +241,13 @@ pub fn WorkerHandle.request_shutdown(w: WorkerHandle) {
 /// Cleanly shuts down and joins the worker thread, releasing all linear channels and handles.
 /// Closes outbound channels and sinks BEFORE joining so the worker wakes up in <1 ms.
 pub fn WorkerHandle.stop(move w: WorkerHandle) {
-    let WorkerHandle { cmd_tx, read_tx, phone_wants, evt_rx, thumb_rx, cancel, shutdown, progress, thread } = move w
+    let WorkerHandle { cmd_tx, poker, read_tx, phone_wants, evt_rx, thumb_rx, cancel, shutdown, progress, thread } = move w
     shutdown.with { a => a.store(true, .Relaxed) }
     cancel.with { a => a.store(true, .Relaxed) }
     std.sync.Channel.close(evt_rx)
     std.sync.Channel.close(thumb_rx)
     let _ = cmd_tx.try_send(.Shutdown)
+    poker.release()
     std.sync.Sink.release(move cmd_tx)
     std.sync.Sink.release(move read_tx)
     std.sync.Shared.release_mutex(move phone_wants)
@@ -198,6 +261,7 @@ pub fn WorkerHandle.stop(move w: WorkerHandle) {
 
 linear struct WorkerArgs {
     cmd_rx: std.sync.Channel<WorkerCmd>
+    poked: std.sync.Shared<std.sync.Atomic<bool>>
     errands: Errands
     evt_tx: std.sync.Sink<WorkerEvent>
     cancel: std.sync.Shared<std.sync.Atomic<bool>>
@@ -209,8 +273,9 @@ linear struct WorkerArgs {
 
 /// Spawns the background USB/MTP worker thread. Thumbnails are kept below `cache_dir`.
 pub fn spawn_worker(journal_path: str, cache_dir: str, auto_demo: bool) -> Option<WorkerHandle> needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock, usb.LibUsb } {
-    let cmd_ch = std.sync.Channel.new<WorkerCmd>(128u64)
+    let cmd_ch = command_queue()
     let cmd_tx = cmd_ch.sink()
+    let poker = Poker.new(cmd_tx)
     let read_ch = std.sync.Channel.new<ReadReq>(16u64)
     let read_tx = read_ch.sink()
     let phone_wants = std.sync.Shared.new_mutex(WantList {})
@@ -224,6 +289,7 @@ pub fn spawn_worker(journal_path: str, cache_dir: str, auto_demo: bool) -> Optio
 
     let args = WorkerArgs {
         cmd_rx: move cmd_ch
+        poked: poker.waiting.share()
         errands: Errands { reads: move read_ch, wants: phone_wants.share(), thumb_tx: move thumb_tx, cache_dir: cache_dir.clone(), folder: "" }
         evt_tx: move evt_tx
         cancel: cancel.share()
@@ -239,6 +305,7 @@ pub fn spawn_worker(journal_path: str, cache_dir: str, auto_demo: bool) -> Optio
     match move res {
         .Ok(thread) => .Some(WorkerHandle {
             cmd_tx: move cmd_tx
+            poker: move poker
             read_tx: move read_tx
             phone_wants: move phone_wants
             evt_rx: move evt_rx
@@ -249,8 +316,10 @@ pub fn spawn_worker(journal_path: str, cache_dir: str, auto_demo: bool) -> Optio
             thread: move thread
         })
         .Err(err) => {
-            let WorkerArgs { cmd_rx, errands, evt_tx: a_evt, cancel: ac, shutdown: asd, progress: ap, .. } = move err.arg
+            let WorkerArgs { cmd_rx, poked, errands, evt_tx: a_evt, cancel: ac, shutdown: asd, progress: ap, .. } = move err.arg
             std.sync.Channel.release(move cmd_rx)
+            std.sync.Shared.release_atomic(move poked)
+            poker.release()
             errands.release()
             std.sync.Sink.release(move a_evt)
             std.sync.Shared.release_atomic(move ac)
@@ -369,8 +438,9 @@ priv fn catalog_items(infos: [mtp.ObjectInfo], storage: str, folder: str, serial
 }
 
 priv fn worker_main(move a: WorkerArgs) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, usb.LibUsb } {
-    let WorkerArgs { cmd_rx, errands, evt_tx, cancel, shutdown, progress, journal_path, auto_demo } = move a
+    let WorkerArgs { cmd_rx, poked, errands, evt_tx, cancel, shutdown, progress, journal_path, auto_demo } = move a
     defer std.sync.Channel.release(move cmd_rx)
+    defer std.sync.Shared.release_atomic(move poked)
     defer errands.release()
     defer std.sync.Sink.release(move evt_tx)
     defer std.sync.Shared.release_atomic(move cancel)
@@ -404,11 +474,32 @@ priv fn worker_main(move a: WorkerArgs) needs { std.sys.Fs, std.sys.Process, std
     }
 
     let last_recheck_ns: u64 = 0u64
+    let resync_due = false
 
     // Priority loop: control commands ALWAYS preempt thumbnail fetches, and shutdown exits immediately!
     let running = true
     while running && !is_flag(shutdown) {
         let cmd_res = cmd_rx.try_recv()
+        if resync_due {
+            resync_due = false
+            // Someone who ejects the phone in the middle of a copy does not want it read again.
+            let leaving = match cmd_res { .Ok(next) => next.lets_go(), .Err(e) => e is .Closed }
+            if !leaving {
+                resync_session(
+                    mut backend,
+                    mut session,
+                    mut storages,
+                    mut serial,
+                    mut session_gen,
+                    mut open_folder,
+                    journal,
+                    demo_shared.share(),
+                    shutdown,
+                    errands,
+                    evt_tx,
+                )
+            }
+        }
         match move cmd_res {
             .Err(.Closed) => { running = false }
             .Err(.Empty) => {
@@ -435,9 +526,11 @@ priv fn worker_main(move a: WorkerArgs) needs { std.sys.Fs, std.sys.Process, std
                     .Err(.Closed) => { running = false }
                     .Err(.Timeout) => {}
                     .Ok(.Shutdown) => { running = false }
+                    .Ok(.Poke) => { heard_poke(poked) }
                     .Ok(cmd) => {
                         running = process_worker_cmd(
                             move cmd,
+                            mut resync_due,
                             mut backend,
                             mut session,
                             mut storages,
@@ -457,9 +550,11 @@ priv fn worker_main(move a: WorkerArgs) needs { std.sys.Fs, std.sys.Process, std
                 }
             }
             .Ok(.Shutdown) => { running = false }
+            .Ok(.Poke) => { heard_poke(poked) }
             .Ok(cmd) => {
                 running = process_worker_cmd(
                     move cmd,
+                    mut resync_due,
                     mut backend,
                     mut session,
                     mut storages,
@@ -501,8 +596,11 @@ priv fn run_errands(
     }
 }
 
+/// Executes one command. False when the worker should end. Sets `resync_due` when the command left the
+/// phone in the middle of a file.
 priv fn process_worker_cmd(
     move cmd: WorkerCmd,
+    mut resync_due: bool,
     mut backend: ActiveBackend,
     mut session: mtp.Session,
     mut storages: Vec<mtp.StorageInfo>,
@@ -523,7 +621,7 @@ priv fn process_worker_cmd(
     match move cmd {
         .Shutdown => false
         .Poke => true
-        .OpenUsbCandidate { dev_ptr, info, release_ptpcamerad } => {
+        .OpenUsbCandidate { dev_ptr, info, release_ptpcamerad, quiet } => {
             disconnect_current(mut backend, mut session, demo_shared.share(), false)
             errands.forget()
             open_folder = .None
@@ -559,11 +657,13 @@ priv fn process_worker_cmd(
                 }
                 .Err(e) => {
                     let _ = evt_tx.send(.ConnChanged { state: .NoDevice })
-                    let _ = evt_tx.try_send(.Notice {
-                        tone: .Warning
-                        title: "Could not open ${info.display_name()}"
-                        detail: "${e}"
-                    })
+                    if !quiet {
+                        let _ = evt_tx.try_send(.Notice {
+                            tone: .Warning
+                            title: "Could not open ${info.display_name()}"
+                            detail: "${e}"
+                        })
+                    }
                 }
                 .Ok(dev) => {
                     attach_usb_session(
@@ -577,6 +677,7 @@ priv fn process_worker_cmd(
                         shutdown,
                         mut errands,
                         evt_tx,
+                        quiet,
                     )
                 }
             }
@@ -719,46 +820,74 @@ priv fn process_worker_cmd(
                 disconnect_current(mut backend, mut session, demo_shared.share(), true)
                 errands.forget()
                 let _ = evt_tx.send(.ConnChanged { state: .NoDevice })
-            } else if needs_resync && !is_flag(shutdown) {
-                // After mid-stream cancel, cleanly resynchronize bulk pipes & reopen MTP session!
-                resync_active_session(mut backend, mut session, demo_shared.share())
+            } else if needs_resync {
+                resync_due = true
             }
             !is_flag(shutdown)
         }
     }
 }
 
-priv fn resync_active_session(
+/// Brings back a phone that was left in the middle of a file. Android numbers its files anew for each
+/// connection, so this is a new one for the window too: everything is read and reported again, and
+/// commands with handles from before are refused.
+priv fn resync_session(
     mut backend: ActiveBackend,
     mut session: mtp.Session,
+    mut storages: Vec<mtp.StorageInfo>,
+    mut serial: str,
+    mut session_gen: u64,
+    mut open_folder: Option<(u32, u32)>,
+    journal: transfer.Journal,
     move demo_shared: std.sync.Shared<std.sync.Mutex<demo.Responder>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    errands: Errands,
+    evt_tx: std.sync.Sink<WorkerEvent>,
 ) needs { usb.LibUsb, std.sys.Clock } {
     defer std.sync.Shared.release_mutex(move demo_shared)
-    match backend {
-        .None => {}
+    if is_flag(shutdown) { return }
+    errands.forget()
+    open_folder = .None
+    session_gen += 1u64
+    let back = match backend {
+        .None => true
         .Demo => {
             demo_shared.with_mutex { mut r => r.reconnect() }
-            provide { demo.DemoPipe(demo_shared.share()) } {
-                let reopened: Option<mtp.Session> = try { .Some(mtp.Session.open()?) } catch { _ => .None }
-                if move reopened is .Some(s) {
-                    session = move s
-                }
-            }
+            connect_demo_session(session_gen, demo_shared.share(), mut session, mut storages, mut serial, journal, evt_tx)
         }
         .Usb { dev } => {
             let pipe = dev.pipe
+            let target = dev.device.clone()
             provide { usb.UsbPipe(pipe) } {
                 session.close()
             }
             let _ = usb.reset_usb_device(dev)
             std.sys.Clock.sleep(std.time.millis(250))
             provide { usb.UsbPipe(pipe) } {
-                let reopened: Option<mtp.Session> = try { .Some(mtp.Session.open()?) } catch { _ => .None }
-                if move reopened is .Some(s) {
+                let reopened: Option<(mtp.Session, Vec<mtp.StorageInfo>)> = try {
+                    let s = mtp.Session.open()?
+                    let sts = s.get_storages()?
+                    .Some((move s, move sts))
+                } catch { _ => .None }
+                if move reopened is .Some((s, sts)) {
                     session = move s
+                    storages = move sts
+                    if storages.is_empty() {
+                        let _ = evt_tx.send(.ConnChanged { state: awaiting_permission(session) })
+                    } else {
+                        load_usb_device(session_gen, target, mut session, storages.view_of(), serial, journal, shutdown, evt_tx)
+                    }
+                    true
+                } else {
+                    false
                 }
             }
         }
+    }
+    if !back {
+        disconnect_current(mut backend, mut session, demo_shared.share(), true)
+        storages.clear()
+        let _ = evt_tx.send(.ConnChanged { state: .NoDevice })
     }
 }
 
@@ -900,6 +1029,7 @@ priv fn attach_usb_session(
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     mut errands: Errands,
     evt_tx: std.sync.Sink<WorkerEvent>,
+    quiet: bool,
 ) needs { usb.LibUsb, std.sys.Clock, std.sys.Fs } {
     let target = dev.device.clone()
     let pipe = dev.pipe
@@ -932,11 +1062,13 @@ priv fn attach_usb_session(
             usb.close_device(mut dev)
             if !is_flag(shutdown) {
                 let _ = evt_tx.send(.ConnChanged { state: .NoDevice })
-                let _ = evt_tx.send(.Notice {
-                    tone: .Error
-                    title: "Could not open MTP session on ${target.display_name()}"
-                    detail: "${err}"
-                })
+                if !quiet {
+                    let _ = evt_tx.send(.Notice {
+                        tone: .Error
+                        title: "Could not open MTP session on ${target.display_name()}"
+                        detail: "${err}"
+                    })
+                }
             }
             return
         }
@@ -1102,8 +1234,19 @@ priv fn handle_session_cmd(
     errands: Errands,
     evt_tx: std.sync.Sink<WorkerEvent>,
 ) -> (bool, bool) needs { ptp.BulkPipe, std.sys.Fs } {
+    if cmd.made_for() is .Some(asked_gen) && asked_gen != session_gen {
+        // The window has moved on from the folder it wanted to see. Anything else was meant to happen.
+        if !(cmd is .BrowseFolder { .. }) {
+            let _ = evt_tx.send(.Notice {
+                tone: .Warning
+                title: "Nothing was done"
+                detail: "The phone was reconnected in the meantime. Please try again."
+            })
+        }
+        return (false, false)
+    }
     match move cmd {
-        .BrowseFolder { storage_id, parent } => {
+        .BrowseFolder { storage_id, parent, .. } => {
             open_folder = .Some((storage_id, parent))
             emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, open_folder, journal, evt_tx)
             (false, false)
@@ -1120,7 +1263,7 @@ priv fn handle_session_cmd(
             emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, open_folder, journal, evt_tx)
             (false, false)
         }
-        .StartDownload { items, dest_dir, organize_by_date, policy, skip_journal } => {
+        .StartDownload { items, dest_dir, organize_by_date, policy, skip_journal, .. } => {
             let receipt = transfer.run_download_batch(
                 mut session,
                 serial,
@@ -1137,9 +1280,9 @@ priv fn handle_session_cmd(
             receipt.session_gen = session_gen
             progress.with_mutex { mut p => p.active = false }
             let was_disconnected = receipt.disconnected
-            let was_cancelled = receipt.cancelled
+            let broken_off = receipt.needs_resync
             let _ = evt_tx.send(.TransferFinished { receipt })
-            (was_disconnected, was_cancelled)
+            (was_disconnected, broken_off)
         }
         .ScanBackup { backup_dir, scope } => {
             let plan = transfer.scan_incremental_backup(
@@ -1154,7 +1297,7 @@ priv fn handle_session_cmd(
             let _ = evt_tx.send(.BackupScanned { session_gen, plan: move plan })
             (false, false)
         }
-        .RunBackup { plan } => {
+        .RunBackup { plan, .. } => {
             let backup_dir = plan.backup_dir.clone()
             let scope = plan.scope
             let receipt = transfer.run_incremental_backup(
@@ -1170,8 +1313,9 @@ priv fn handle_session_cmd(
             progress.with_mutex { mut p => p.active = false }
             let was_disconnected = receipt.disconnected
             let was_cancelled = receipt.cancelled
+            let broken_off = receipt.needs_resync
             let _ = evt_tx.send(.TransferFinished { receipt })
-            if !was_disconnected && !was_cancelled {
+            if !was_disconnected && !was_cancelled && !broken_off {
                 let refreshed = transfer.scan_incremental_backup(
                     mut session,
                     storages.view_of(),
@@ -1183,13 +1327,16 @@ priv fn handle_session_cmd(
                 )
                 let _ = evt_tx.send(.BackupScanned { session_gen, plan: move refreshed })
             }
-            (was_disconnected, was_cancelled)
+            (was_disconnected, broken_off)
         }
-        .UploadFiles { paths, storage_id, parent } => {
+        .UploadFiles { paths, storage_id, parent, .. } => {
             let uploaded: u64 = 0u64
             let failed: u64 = 0u64
             let last_err = ""
             let was_cancelled = false
+            // The phone was left waiting for the rest of a file, or is gone.
+            let broken_off = false
+            let gone = false
             let grand_total: u64 = 0u64
             for i in 0..paths.len() {
                 let sz = try { std.sys.Fs.stat(paths[i])?.len } catch { _ => 0u64 }
@@ -1218,6 +1365,8 @@ priv fn handle_session_cmd(
                     p.file_bytes = 0u64
                     p.file_total = file_sz
                 }
+                // Every request to the phone takes the next number, so this tells whether one was made.
+                let unasked = session.next_tx_id
                 let ok = try {
                     let _ = transfer.upload_one_stream(mut session, pth, storage_id, parent, cancel) { got, tot =>
                         progress.with_mutex { mut p =>
@@ -1231,10 +1380,14 @@ priv fn handle_session_cmd(
                 } catch {
                     transfer.TransferError.Cancelled => {
                         was_cancelled = true
+                        broken_off = session.next_tx_id != unasked
                         false
                     }
                     e => {
                         last_err = "${e}"
+                        gone = e is .Ptp { err: ptp.PtpError.Disconnected }
+                        // A phone that answered, even with a refusal, is not waiting for anything.
+                        broken_off = session.next_tx_id != unasked && !(e is .Ptp { err: ptp.PtpError.Response { .. } } | .Ptp { err: ptp.PtpError.DeviceBusy })
                         false
                     }
                 }
@@ -1245,24 +1398,27 @@ priv fn handle_session_cmd(
                 } else {
                     failed += 1u64
                 }
+                if gone || broken_off { break }
             }
             progress.with_mutex { mut p => p.active = false }
+            let untried = paths.len() - uploaded - failed
             let msg = if was_cancelled {
                 "Upload stopped after ${uploaded} file(s)"
+            } else if untried > 0u64 {
+                "Sent ${uploaded}, ${failed} failed (${last_err}), ${untried} not tried"
             } else if failed == 0u64 {
                 "Sent ${uploaded} file(s) to Android"
             } else {
                 "Sent ${uploaded}, ${failed} failed (${last_err})"
             }
             let _ = evt_tx.send(.UploadFinished { uploaded, failed, message: msg })
-            if !was_cancelled {
+            if !gone && !broken_off {
                 send_catalog(session_gen, mut session, storages.view_of(), serial, journal, shutdown, evt_tx)
                 emit_open_folder_refresh(mut session, storages.view_of(), serial, session_gen, open_folder, journal, evt_tx)
             }
-            (false, was_cancelled)
+            (gone, broken_off)
         }
-        .CreateFolder { session_gen: req_gen, storage_id, parent, name } => {
-            if req_gen != session_gen { return (false, false) }
+        .CreateFolder { storage_id, parent, name, .. } => {
             let ok = try {
                 let _ = session.create_folder(storage_id, parent, name)?
                 true
@@ -1286,8 +1442,7 @@ priv fn handle_session_cmd(
             }
             (false, false)
         }
-        .RenameObject { session_gen: req_gen, handle, new_name } => {
-            if req_gen != session_gen { return (false, false) }
+        .RenameObject { handle, new_name, .. } => {
             let ok = try {
                 session.rename_object(handle, new_name)?
                 true
@@ -1304,25 +1459,32 @@ priv fn handle_session_cmd(
             if ok { let _ = evt_tx.send(.Renamed { session_gen, handle, name: new_name }) }
             (false, false)
         }
-        .DeleteObjects { session_gen: req_gen, handles } => {
-            if req_gen != session_gen { return (false, false) }
+        .DeleteObjects { handles, .. } => {
             let deleted: Vec<u32> = []
             for i in 0..handles.len() {
+                // Quitting waits for the worker, and must not go on deleting meanwhile.
+                if is_flag(shutdown) { break }
                 let ok = try { session.delete_object(handles[i])?; true } catch { _ => false }
                 if ok { deleted.push(handles[i]) }
             }
+            let all = deleted.len() == handles.len()
             let _ = evt_tx.send(.Notice {
-                tone: .Info
-                title: "Removed ${deleted.len()} item(s) from phone"
+                tone: if all { .Info } else { .Warning }
+                title: if all { "Removed ${deleted.len()} item(s) from phone" } else { "Removed ${deleted.len()} of ${handles.len()} item(s) from phone" }
                 detail: "Mac copies are untouched."
             })
             let _ = evt_tx.send(.Removed { session_gen, handles: move deleted })
             (false, false)
         }
-        .FreeSpace { session_gen: req_gen, verified } => {
-            if req_gen != session_gen { return (false, false) }
-            let (deleted, skipped) = transfer.verify_and_free_space(mut session, verified.view_of())
-            let _ = evt_tx.send(.FreeSpaceFinished { deleted, skipped })
+        .FreeSpace { verified, .. } => {
+            let deleted = 0u64
+            for i in 0..verified.len() {
+                if is_flag(shutdown) { break }
+                let (gone, _) = transfer.verify_and_free_space(mut session, verified.view_of()[i..i + 1u64])
+                deleted += gone
+            }
+            let _ = evt_tx.send(.FreeSpaceFinished { deleted, skipped: verified.len() - deleted })
+            if is_flag(shutdown) { return (false, false) }
             let sts = try { session.get_storages()? } catch { _ => storages.clone() }
             storages = move sts
             send_catalog(session_gen, mut session, storages.view_of(), serial, journal, shutdown, evt_tx)

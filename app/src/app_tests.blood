@@ -530,6 +530,220 @@ test "a player gets the bytes it asks for" {
     assert video_mime("a.MP4") == "video/mp4" && video_mime("a.mkv").is_empty()
 }
 
+test "a thumbnail the Mac had to make comes back after scrolling far away" {
+    let s = demo_state()
+    let photo = s.items[0].clone()
+    s.catalog.clear()
+    for i in 0..1000u64 {
+        let it = photo.clone()
+        it.info.handle = (5000u64 + i).to_u32()
+        s.catalog.push(move it)
+    }
+    refresh_view(mut s)
+    let made = s.items[0].info.handle
+    apply_worker_event(mut s, .ThumbMissing { session_gen: s.session_gen, handle: made })
+    keep_thumb(mut s, made, ui.ImageId.external(ui.ExternalSlot { raw: made }), 0.75)
+    s.scroll_y = current_flow(s).height - content_height(s.win_h)
+    for i in 500u64..1000u64 {
+        let handle = s.items[i].info.handle
+        keep_thumb(mut s, handle, ui.ImageId.external(ui.ExternalSlot { raw: handle }), 0.75)
+    }
+    assert s.thumb_ids.lookup(made).is_none()
+    s.scroll_y = 0.0
+    s.pending_actions.clear()
+    queue_visible_thumbs(mut s)
+    let .WantThumbs { items } = s.pending_actions[0].clone() else { assert false; return }
+    assert items[0].handle == made
+}
+
+test "the preview steps left and right through a list, with the arrow keys and its buttons" {
+    let s = demo_state()
+    s.view_mode = .List
+    let h = [s.items[i].info.handle for i in 0..3u64]
+    tell(mut s, .ClickItem { handle: h[0], pick: .Only })
+    let scene = open_scene(s)
+    // The list itself has nothing to the side.
+    press(mut scene, mut s, .Right, ui.Mods {})
+    assert s.cursor == .Some(h[0])
+    press(mut scene, mut s, .Space, ui.Mods {})
+    press(mut scene, mut s, .Right, ui.Mods {})
+    assert s.preview == .Some(h[1])
+    let middle = 52.0 + (s.win_h - 52.0 - 72.0) * 0.5
+    tap(mut scene, mut s, s.win_w - 30.0, middle)
+    assert s.preview == .Some(h[2])
+    tap(mut scene, mut s, 30.0, middle)
+    press(mut scene, mut s, .Left, ui.Mods {})
+    assert s.preview == .Some(h[0])
+}
+
+test "files a search has hidden are neither deleted nor copied" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    tell(mut s, .SearchChanged { query: "japan" })
+    let found = s.items[0].info.handle
+    tell(mut s, .SearchChanged { query: "" })
+    let other = 0u32
+    for i in 0..s.items.len() { if !s.items[i].info.filename.contains("japan") { other = s.items[i].info.handle; break } }
+    tell(mut s, .ClickItem { handle: other, pick: .Only })
+    tell(mut s, .SearchChanged { query: "japan" })
+    assert s.index_of(.Some(other)).is_none()
+    redraw(mut scene, s)
+    press(mut scene, mut s, .Backspace, ui.Mods { cmd: true })
+    assert s.modal == .None && selection_stats(s).0 == 0u64
+
+    tell(mut s, .ClickItem { handle: found, pick: .Toggle })
+    redraw(mut scene, s)
+    press(mut scene, mut s, .Backspace, ui.Mods { cmd: true })
+    assert s.modal == .DeleteConfirm { handles: [found] }
+    tell(mut s, .CloseModal)
+    assert selected_file_objects(s).len() == 1u64
+    // They are still selected once they are back in view.
+    tell(mut s, .SearchChanged { query: "" })
+    assert selection_stats(s).0 == 2u64
+}
+
+test "clicking a row in the palette closes it, like Return does" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    let dark = s.dark
+    press(mut scene, mut s, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    feed(mut scene, mut s, .Commit { text: "appearance" })
+    assert palette_rows(s)[0].msg == .ToggleTheme
+    // The first row, below the field and the group's heading.
+    tap(mut scene, mut s, s.win_w * 0.5, (s.win_h - 440.0) * 0.36 + 55.0 + 6.0 + 30.0 + 19.0)
+    assert s.dark != dark && !s.palette_open
+}
+
+test "clicking an item in a menu closes the menu" {
+    let s = demo_state()
+    // Where each item sits below the top of its menu.
+    for at in [19.0f32, 47.0, 75.0, 114.0] {
+        tell(mut s, .OpenMenu { menu: .Device { x: 10.0, y: 116.0 } })
+        s.pending_actions.clear()
+        let dark = s.dark
+        let scene = open_scene(s)
+        tap(mut scene, mut s, 100.0, 116.0 + at)
+        assert s.menu == .None
+        assert s.dark != dark || s.modal == .FaultLab || !s.pending_actions.is_empty()
+        tell(mut s, .CloseModal)
+    }
+    tell(mut s, .OpenMenu { menu: .File { handle: s.items[0].info.handle, x: 400.0, y: 200.0 } })
+    let scene = open_scene(s)
+    tap(mut scene, mut s, 480.0, 200.0 + 75.0)
+    assert s.inspector_open && s.menu == .None
+}
+
+test "a date the phone garbled never stops the app" {
+    let today = 20261229u64
+    assert friendly_date("20261229T091422", today) == "Today, 09:14"
+    // Cutting the time out of these would split a character.
+    for raw in ["20261229T1é234", "20261229T091é2", "20261229Tab:cd", "20261229T9971", "20261229T0"] {
+        assert friendly_date(raw, today) == "Today"
+    }
+    assert friendly_date("2026122é", today) == "—"
+}
+
+test "freeing space says what was really deleted" {
+    let s = demo_state()
+    for (deleted, skipped, title, tone) in [
+        (3u64, 0u64, "Space freed on phone", ui.kit.ToastTone.Success),
+        (2u64, 1u64, "2 originals deleted from the phone", ui.kit.ToastTone.Warning),
+        (0u64, 3u64, "No space was freed", ui.kit.ToastTone.Warning),
+    ] {
+        s.toasts = ui.kit.ToastQueue.new()
+        apply_worker_event(mut s, .FreeSpaceFinished { deleted, skipped })
+        let told = s.toasts.items()
+        assert told.len() == 1u64 && told[0].title == title && told[0].tone == tone
+    }
+}
+
+test "a new folder goes into the folder that is open, and nowhere else" {
+    let s = demo_state()
+    let sid = s.storages[1].storage_id
+    tell(mut s, .SelectNav { section: .Storage { storage_id: sid } })
+    s.crumbs.push(Crumb { handle: 77u32, name: "Trip" })
+    let scene = open_scene(s)
+    let keys = ui.Mods { cmd: true, shift: true }
+    press(mut scene, mut s, .Char { ch: 'n' }, keys)
+    s.pending_actions.clear()
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    assert s.pending_actions == [AppAction.CreateFolder { session_gen: s.session_gen, storage_id: sid, parent: 77u32, name: "New Folder" }]
+
+    // A phone that was plugged in again has other handles.
+    apply_worker_event(mut s, .DeviceLoaded { session_gen: 2u64, conn: s.conn.clone(), storages: s.storages.clone(), catalog: s.catalog.clone(), root_items: [], pref: .None })
+    assert s.crumbs.is_empty()
+    tell(mut s, .SelectNav { section: .Photos })
+    redraw(mut scene, s)
+    press(mut scene, mut s, .Char { ch: 'n' }, keys)
+    assert s.modal == .None
+}
+
+test "no transfer starts without a phone, so it is still looked for" {
+    let s = demo_state()
+    tell(mut s, .OpenDrainModal)
+    apply_worker_event(mut s, .ConnChanged { state: .NoDevice })
+    s.pending_actions.clear()
+    let scene = open_scene(s)
+    settle(mut scene, mut s)
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    assert s.toasts.items().len() == 1u64
+    tell(mut s, .SelectAll)
+    tell(mut s, .CopySelectedToMac)
+    assert !s.progress.active && s.pending_actions.is_empty() && needs_scan(s, false)
+}
+
+test "the palette offers every action, but only while it can do something" {
+    let s = demo_state()
+    s.selected.clear()
+    for msg in [Msg.SelectAll, .FocusSearch, .PickBackupFolder, .RevealBackupInFinder, .ToggleOrganizeByDate, .CycleConflictPolicy, .Quit, .SetSort { sort: .NameAsc }, .SetBackupScope { scope: .MediaOnly }] {
+        assert offers(s, msg)
+    }
+    // Already so, or nothing to do it to.
+    for msg in [Msg.SetSort { sort: .DateDesc }, .GoParent, .OpenFreeSpaceConfirm, .OpenDeleteSelected, .ClickAway] { assert !offers(s, msg) }
+
+    s.receipt = build_demo_snapshot("receipt").receipt.clone()
+    s.session_gen = 1u64
+    assert offers(s, .OpenFreeSpaceConfirm)
+    s.nav = .Storage { storage_id: s.active_storage }
+    s.crumbs = [Crumb { handle: ptp.HANDLE_ROOT, name: "Internal shared storage" }, Crumb { handle: 1u32, name: "DCIM" }]
+    assert offers(s, .GoParent)
+    tell(mut s, .SearchChanged { query: "no such file" })
+    assert s.items.is_empty() && !offers(s, .SelectAll)
+    tell(mut s, .OpenPreview { handle: s.catalog[0].info.handle })
+    assert !offers(s, .FocusSearch)
+}
+
+test "searching from the palette puts the keyboard in the search field" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    press(mut scene, mut s, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    feed(mut scene, mut s, .Commit { text: "search files" })
+    press(mut scene, mut s, .Enter, ui.Mods {})
+    feed(mut scene, mut s, .Commit { text: "japan" })
+    assert !s.palette_open && s.search == "japan"
+}
+
+test "the preview reads RAW photos and AVIF, which Android reports without a format" {
+    let s = demo_state()
+    for (name, reads) in [("PXL_1.DNG", true), ("pic.avif", true), ("notes.txt", false), ("dng", false)] {
+        close_preview(mut s)
+        let handle = s.items[1].info.handle
+        for i in 0..s.catalog.len() {
+            if s.catalog[i].info.handle != handle { continue }
+            s.catalog[i].info.format = ptp.FMT_UNDEFINED
+            s.catalog[i].info.filename = name.clone()
+        }
+        refresh_view(mut s)
+        s.pending_actions.clear()
+        tell(mut s, .OpenPreview { handle })
+        let asked = false
+        for i in 0..s.pending_actions.len() {
+            if s.pending_actions[i] is .WantStills { keep, .. } { asked = keep.contains(handle) }
+        }
+        assert asked == reads
+    }
+}
+
 priv fn icon_name(decl: ui.engine.Decl, node: u64) -> str {
     let at = decl.text_at[node].to_u64()
     let len = decl.text_len[node].to_u64()

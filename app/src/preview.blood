@@ -31,7 +31,9 @@ pub fn preview_picture(s: AppState, it: CatalogItem) -> ui.Rect {
 
 /// Pixels the longer side of a photo has on screen.
 pub fn still_pixels(s: AppState, it: CatalogItem) -> u32 {
-    let box = preview_picture(s, it)
+    // Nothing tells the shape of a RAW photo before it is decoded, so it may need the whole stage.
+    let known = it.info.is_image() || shown_still(s, it.info.handle).is_some()
+    let box = if known { preview_picture(s, it) } else { preview_stage(s, false) }
     std.num.clamp<f32>(std.f32.ceil(std.num.max<f32>(box.w, box.h) * s.pixels), 256.0, 6000.0).to_u32()
 }
 
@@ -82,6 +84,8 @@ priv fn draw_picture(s: AppState, it: CatalogItem, p: Palette, mut v: ui.View<Ms
             if s.video.handle == handle && s.video.showing { return }
             if s.thumb_ids.lookup(handle) is .Some(id) && !id.is_none() {
                 v.image("thumb", size, id)
+            } else if still.is_none() && !it.info.is_image() && reads_as_photo(it.info) {
+                breathing(mut v, "wait", box.w, box.h, p, p.base)
             } else if !sharp && (it.info.is_image() || it.info.is_video()) && !s.no_thumb.contains(handle) {
                 breathing(mut v, "wait", box.w, box.h, p, p.base)
             } else if !sharp {

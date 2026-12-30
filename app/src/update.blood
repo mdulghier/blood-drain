@@ -63,7 +63,8 @@ priv fn open_folder(mut s: AppState, storage_id: u32, handle: u32, name: str) {
     s.pending_actions.push(.BrowseFolder { storage_id, parent: handle })
 }
 
-/// Arrow keys: along the row, or to the closest file in the next one. Lists only go up and down.
+/// Arrow keys: along the row, or to the closest file in the next one. Lists only go up and down, but
+/// the preview has a file to its left and right in any view.
 priv fn move_cursor(mut s: AppState, step: Step, extend: bool) {
     let n = s.items.len()
     if n == 0u64 { return }
@@ -72,12 +73,15 @@ priv fn move_cursor(mut s: AppState, step: Step, extend: bool) {
         .Some(at) => {
             let back = if at > 0u64 { at - 1u64 } else { 0u64 }
             let ahead = std.num.min<u64>(at + 1u64, n - 1u64)
-            if s.view_mode == .List {
-                match step { .Up => back, .Down => ahead, _ => at }
+            let list = s.view_mode == .List
+            if list && s.preview.is_none() && (step == .Left || step == .Right) {
+                at
             } else {
                 match step {
                     .Left => back
                     .Right => ahead
+                    .Up if list => back
+                    .Down if list => ahead
                     .Up => current_flow(s).step_row(at, false)
                     .Down => current_flow(s).step_row(at, true)
                 }
@@ -112,6 +116,9 @@ priv fn reset_pace(mut s: AppState) {
     s.last_sample_bytes = 0u64
     s.last_sample_ns = 0u64
 }
+
+/// The worker takes one transfer at a time, and drops it when there is no phone.
+priv fn can_transfer(s: AppState) -> bool { s.conn is .Connected { .. } && !s.progress.active }
 
 priv fn begin_transfer(mut s: AppState, files: u64, bytes: u64, first: str) {
     s.receipt = .None
@@ -345,6 +352,11 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 apply_msg(mut s, rows[s.palette_ix].msg.clone(), mut cmds)
             }
         }
+        .Choose { msg: chosen } => {
+            s.palette_open = false
+            s.menu = .None
+            apply_msg(mut s, move chosen, mut cmds)
+        }
         .SelectAll => {
             s.selected.clear()
             for i in 0..s.items.len() {
@@ -449,6 +461,7 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .StartBackup => {
             s.modal = .None
+            if !can_transfer(s) { return }
             let .Some(plan) = s.sync_plan.clone() else { return }
             if plan.items.is_empty() {
                 let _ = s.toasts.push(.Info, "Backup up to date", "All ${plan.unchanged_count} files already match your Mac backup.", 3500u32, true)
@@ -460,6 +473,10 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .StartDrain => {
             // The sheet stays: it turns into the progress view, then into the receipt.
             if s.progress.active { return }
+            if !can_transfer(s) {
+                let _ = s.toasts.push(.Info, "No phone connected", "Plug it in to drain what is left.", 3500u32, true)
+                return
+            }
             s.drain_plan = compute_drain_plan(s.catalog.view_of())
             if s.drain_plan.items.is_empty() { return }
             let first = s.drain_plan.items[0].filename.clone()
@@ -474,7 +491,7 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .CopySelectedToMac => {
             s.menu = .None
-            if s.progress.active { return }
+            if !can_transfer(s) { return }
             let files = selected_file_objects(s)
             if files.is_empty() {
                 let _ = s.toasts.push(.Info, "No files selected", "Select one or more files to copy.", 3000u32, true)
@@ -529,10 +546,12 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .OpenNewFolderModal => {
+            // Only an open folder says where the new one goes.
+            let .Storage { storage_id } = s.nav else { return }
             if !(s.conn is .Connected { .. }) { return }
             s.menu = .None
             s.modal_input = "New Folder"
-            s.modal = .NewFolder
+            s.modal = .NewFolder { storage_id, parent: current_folder_handle(s) }
             cmds.focus(name_field_id())
         }
         .OpenRenameModal { handle } => {
@@ -545,9 +564,8 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .OpenDeleteSelected => {
             s.menu = .None
-            if !s.selected.is_empty() {
-                s.modal = .DeleteConfirm { handles: s.selected.clone() }
-            }
+            let handles = [it.info.handle for it in selected_items(s)]
+            if !handles.is_empty() { s.modal = .DeleteConfirm { handles } }
         }
         .ModalInputChanged { value } => {
             s.modal_input = value
@@ -555,23 +573,9 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SubmitModal => {
             let cur = std.mem.replace(mut s.modal, Modal.None)
             match move cur {
-                .NewFolder => {
+                .NewFolder { storage_id, parent } => {
                     let clean = transfer.sanitize_filename(s.modal_input)
-                    let sid = if s.active_storage != 0u32 {
-                        s.active_storage
-                    } else if !s.storages.is_empty() {
-                        s.storages[0].storage_id
-                    } else {
-                        0u32
-                    }
-                    if sid != 0u32 {
-                        s.pending_actions.push(.CreateFolder {
-                            session_gen: s.session_gen
-                            storage_id: sid
-                            parent: current_folder_handle(s)
-                            name: clean
-                        })
-                    }
+                    s.pending_actions.push(.CreateFolder { session_gen: s.session_gen, storage_id, parent, name: clean })
                 }
                 .Rename { handle, .. } => {
                     let clean = transfer.sanitize_filename(s.modal_input)
@@ -699,7 +703,7 @@ pub fn ask_for_stills(mut s: AppState) {
     let stills: Vec<StillWant> = []
     for i in near {
         let it = s.items[i]
-        if !it.info.is_image() { continue }
+        if !reads_as_photo(it.info) { continue }
         keep.push(it.info.handle)
         let longest = still_pixels(s, it)
         if shown_still(s, it.info.handle) is .Some(have) && (have.image.is_none() || have.longest * 5u32 >= longest * 4u32) { continue }
@@ -759,6 +763,8 @@ priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
             s.conn = move state
         }
         .DeviceLoaded { session_gen, conn, storages, catalog, root_items, pref } => {
+            // Read again because a copy broke off. What was copied is still news, though its handles are void.
+            let broke_off = s.conn is .Connected { .. } && s.receipt is .Some(r) && r.needs_resync
             s.loading = catalog.is_empty()
             s.opening = catalog.is_empty()
             s.reading = .None
@@ -775,10 +781,11 @@ priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
             }
             s.catalog = move catalog
             s.folder_items = move root_items
+            s.crumbs.clear()
             release_cached_thumbs(mut s)
-            s.receipt = .None
+            if !broke_off { s.receipt = .None }
             s.progress.active = false
-            s.modal = .None
+            if !broke_off || s.modal != .DrainReview { s.modal = .None }
             s.nav_chosen = false
             s.nav = .New
             s.search = ""
@@ -866,12 +873,14 @@ priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
                 r.verified.clear()
                 s.receipt = .Some(move r)
             }
-            let detail = if skipped == 0u64 {
-                "Safely removed ${deleted} verified original(s) from phone."
+            let kept = "${plural(skipped, "file")} stayed because the copy or the original could not be confirmed."
+            if deleted == 0u64 {
+                let _ = s.toasts.push(.Warning, "No space was freed", if skipped == 0u64 { "Nothing was deleted from the phone." } else { kept }, 5000u32, true)
+            } else if skipped > 0u64 {
+                let _ = s.toasts.push(.Warning, "${plural(deleted, "original")} deleted from the phone", kept, 5000u32, true)
             } else {
-                "Removed ${deleted} verified original(s); kept ${skipped} whose metadata changed."
+                let _ = s.toasts.push(.Success, "Space freed on phone", "${plural(deleted, "original")} deleted. The copies are on your Mac.", 5000u32, true)
             }
-            let _ = s.toasts.push(.Success, "Space freed on phone", detail, 5000u32, true)
         }
         .Notice { tone, title, detail } => {
             let _ = s.toasts.push(tone, title, detail, 4000u32, true)
@@ -1002,6 +1011,8 @@ pub fn keep_thumb(mut s: AppState, handle: u32, id: ui.ImageId, shape: f32) {
         let _ = s.thumb_wanted.remove(old)
         if s.thumb_ids.lookup(old) is .Some(gone) && !gone.is_none() { s.pending_release_images.push(gone) }
         let _ = s.thumb_ids.remove(old)
+        // One the Mac made can be made again.
+        let _ = s.no_thumb.remove(old)
     }
 }
 

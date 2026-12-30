@@ -224,6 +224,32 @@ priv fn run_usb_probe() -> u8 needs { usb.LibUsb, std.Unsafe, std.sys.Stdio, std
     0u8
 }
 
+/// Spaces out attempts at a phone that cannot be opened. Each one resets the phone, so they get rarer
+/// until it is plugged in again or the user asks.
+@derive(Copy, Eq, Show)
+pub struct OpenRetry {
+    /// The device that failed, or 0.
+    pub dev: u64 = 0u64
+    pub failures: u64 = 0u64
+    pub next_ns: u64 = 0u64
+}
+
+priv const RETRY_FIRST_NS: u64 = 3000000000u64
+priv const RETRY_MOST_NS: u64 = 30000000000u64
+
+pub fn OpenRetry.failed(mut r: OpenRetry, dev: u64, now_ns: u64) {
+    if dev != r.dev { r = OpenRetry { dev } }
+    let pause = RETRY_FIRST_NS
+    for _ in 0..std.num.min<u64>(r.failures, 4u64) { pause *= 2u64 }
+    r.failures += 1u64
+    r.next_ns = now_ns + std.num.min<u64>(pause, RETRY_MOST_NS)
+}
+
+pub fn OpenRetry.is_due(r: OpenRetry, now_ns: u64) -> bool { now_ns >= r.next_ns }
+
+/// Whether the user already heard that `dev` cannot be opened.
+pub fn OpenRetry.was_told(r: OpenRetry, dev: u64) -> bool { r.failures > 0u64 && r.dev == dev }
+
 /// Runs the live native macOS Metal desktop application via `ui.app.Runner`.
 priv fn run_desktop_app(auto_demo: bool) -> u8 needs {
     std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random,
@@ -250,6 +276,7 @@ priv fn run_desktop_app(auto_demo: bool) -> u8 needs {
     // The device last handed to the worker. Retained, so it is never mistaken for a newer one.
     let opened_dev: u64 = 0u64
     let last_scan_ns: u64 = 0u64
+    let retry = OpenRetry {}
     let glass_applied: Option<bool> = .None
     // AppKit re-fits the window to its minimum when glass is attached or restyled. Hold the size
     // from just before until that has settled.
@@ -263,7 +290,7 @@ priv fn run_desktop_app(auto_demo: bool) -> u8 needs {
 
     // Kick off first non-blocking fast scan right away (never blocks UI thread!)
     if !auto_demo {
-        usb_inflight = poll_usb_discovery(usb_ctx, mut state, worker, true, mut opened_dev)
+        usb_inflight = poll_usb_discovery(usb_ctx, mut state, worker, true, retry, mut opened_dev)
         last_scan_ns = std.sys.Clock.now()
     }
 
@@ -272,6 +299,8 @@ priv fn run_desktop_app(auto_demo: bool) -> u8 needs {
         // 1. Drain worker events, decoded GPU thumbnails, and live transfer progress!
         let (changed, finished_attempt) = drain_worker_into_state(mut state, worker, helpers, mut runner)
         if finished_attempt {
+            if !(state.conn is .NoDevice) { retry = OpenRetry {} }
+            else if usb_inflight { retry.failed(opened_dev, std.sys.Clock.now()) }
             usb_inflight = false
         }
         if changed {
@@ -285,9 +314,11 @@ priv fn run_desktop_app(auto_demo: bool) -> u8 needs {
             let pause = if state.conn is .NoDevice || state.conn is .Scanning { 3000000000u64 } else { 1000000000u64 }
             if now_ns >= last_scan_ns + pause {
                 last_scan_ns = now_ns
-                if needs_scan(state, usb.is_attached(usb_ctx, opened_dev)) {
+                let attached = usb.is_attached(usb_ctx, opened_dev)
+                if !attached { retry = OpenRetry {} }
+                if needs_scan(state, attached) && retry.is_due(now_ns) {
                     if state.conn is .Connected { .. } { apply_worker_event(mut state, .ConnChanged { state: .NoDevice }) }
-                    usb_inflight = poll_usb_discovery(usb_ctx, mut state, worker, true, mut opened_dev)
+                    usb_inflight = poll_usb_discovery(usb_ctx, mut state, worker, true, retry, mut opened_dev)
                     runner.invalidate(ui.app.MAIN)
                 }
             }
@@ -369,7 +400,7 @@ priv fn run_desktop_app(auto_demo: bool) -> u8 needs {
         // 3. Execute any queued UI actions (worker commands + native macOS `ui.desktop` dialogs!).
         if !state.pending_actions.is_empty() {
             let actions = std.mem.take(mut state.pending_actions)
-            execute_actions(move actions, usb_ctx, mut state, worker, updater, mut helpers, mut usb_inflight, mut opened_dev)
+            execute_actions(move actions, usb_ctx, mut state, worker, updater, mut helpers, mut usb_inflight, mut retry, mut opened_dev)
             runner.invalidate(ui.app.MAIN)
         }
     }
@@ -398,7 +429,7 @@ linear struct Helpers {
 }
 
 priv fn Helpers.start(worker: WorkerHandle) -> Helpers needs { std.sys.Threads, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, media.Native, media.Video } {
-    let server = start_streams(move PhoneLink { reads: worker.read_tx.share(), cmds: worker.cmd_tx.share() })
+    let server = start_streams(move PhoneLink { reads: worker.read_tx.share(), poker: worker.poker.share() })
     let previews: Option<Previewer> = if server is .Some(srv) { spawn_previewer(worker, srv) } else { .None }
     Helpers { thumbs: spawn_thumb_reader(worker), server: move server, previews: move previews, cinema: Cinema.new() }
 }
@@ -421,6 +452,7 @@ priv fn poll_usb_discovery(
     mut s: AppState,
     worker: WorkerHandle,
     release_ptpcamerad: bool,
+    retry: OpenRetry,
     mut opened_dev: u64,
 ) -> bool needs { usb.LibUsb, std.Unsafe } {
     usb.unref_candidate(opened_dev)
@@ -470,7 +502,7 @@ priv fn poll_usb_discovery(
     opened_dev = usb.retain_candidate(dev_ptr)
     s.loading = true
     s.conn = .Scanning
-    if worker.cmd_tx.try_send(.OpenUsbCandidate { dev_ptr, info: target, release_ptpcamerad }) is .Err(_) {
+    if !worker.tell(.OpenUsbCandidate { dev_ptr, info: target, release_ptpcamerad, quiet: retry.was_told(dev_ptr) }) {
         usb.unref_candidate(dev_ptr)
         usb.unref_candidate(opened_dev)
         opened_dev = 0u64
@@ -539,6 +571,21 @@ priv fn scroll_to(mut scene: ui.Scene<Msg>, id: ui.Id, y: f32) -> bool {
     true
 }
 
+/// Whether no transfer can be running after `ev`, on whichever connection it ran.
+pub fn ends_transfer(ev: WorkerEvent) -> bool {
+    match ev {
+        .TransferFinished { .. } | .UploadFinished { .. } | .DeviceLoaded { .. } => true
+        .ConnChanged { state } => !(state is .Connected { .. })
+        _ => false
+    }
+}
+
+/// Whether the worker's progress is about what the window shows. An ejected phone may still be busy
+/// with the end of a copy.
+pub fn shows_progress(s: AppState, snap: transfer.ProgressSnapshot) -> bool {
+    snap.active && s.conn is .Connected { .. }
+}
+
 /// Drains worker events, GPU thumbnail textures, and live transfer telemetry into `AppState`.
 /// Returns `(dirty, finished_connect_attempt)`.
 priv fn drain_worker_into_state(
@@ -564,6 +611,7 @@ priv fn drain_worker_into_state(
     let evs: Vec<WorkerEvent> = []
     let _ = worker.evt_rx.drain(mut evs)
     for ev in move evs {
+        if ends_transfer(ev) { let _ = try { ui.desktop.set_dock_badge(.None)? } catch { _ => () } }
         match move ev {
             .DeviceLoaded { session_gen, conn, storages, catalog, root_items, pref } => {
                 finished_attempt = true
@@ -575,7 +623,6 @@ priv fn drain_worker_into_state(
             }
             .TransferFinished { receipt } => {
                 if receipt.session_gen == s.session_gen {
-                    let _ = try { ui.desktop.set_dock_badge(.None)? } catch { _ => () }
                     let note_body = receipt.headline()
                     let _ = try {
                         ui.desktop.notify(ui.desktop.Notification {
@@ -627,7 +674,7 @@ priv fn drain_worker_into_state(
 
     // 3. Poll live transfer progress using real monotonic elapsed time for accurate MB/s!
     let snap = worker.progress.with_mutex { p => p.clone() }
-    if snap.active {
+    if shows_progress(s, snap) {
         let now_ns = std.sys.Clock.now()
         let dt_ns = if s.last_sample_ns > 0u64 && now_ns > s.last_sample_ns {
             now_ns - s.last_sample_ns
@@ -662,6 +709,19 @@ priv fn drain_worker_into_state(
     (dirty, finished_attempt)
 }
 
+/// Hands a command to the worker. The queue always has room, so this fails only when the worker has
+/// ended, and then nothing may look as if it were still going on.
+priv fn tell_worker(mut s: AppState, worker: WorkerHandle, move cmd: WorkerCmd) {
+    if !worker.tell(move cmd) { report_lost_worker(mut s) }
+}
+
+pub fn report_lost_worker(mut s: AppState) {
+    s.progress.active = false
+    s.loading = false
+    s.sync_scanning = false
+    let _ = s.toasts.push(.Error, "The phone cannot be reached", "Quit Blood Drain and open it again.", 6000u32, true)
+}
+
 /// Dispatches UI side-effect actions to the background worker or native macOS `ui.desktop` APIs.
 priv fn execute_actions(
     move actions: Vec<AppAction>,
@@ -671,22 +731,24 @@ priv fn execute_actions(
     updater: Option<Updater>,
     mut helpers: Helpers,
     mut usb_inflight: bool,
+    mut retry: OpenRetry,
     mut opened_dev: u64,
 ) needs { ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Random, usb.LibUsb, media.Native, media.Video, std.Unsafe } {
     for act in move actions {
         match move act {
             .ScanUsb => {
+                retry = OpenRetry {}
                 if !usb_inflight {
-                    usb_inflight = poll_usb_discovery(usb_ctx, mut s, worker, true, mut opened_dev)
+                    usb_inflight = poll_usb_discovery(usb_ctx, mut s, worker, true, retry, mut opened_dev)
                 }
             }
-            .ConnectDemo => { let _ = worker.cmd_tx.send(.ConnectDemo) }
-            .Disconnect => { let _ = worker.cmd_tx.send(.Disconnect) }
-            .ReconnectDemo => { let _ = worker.cmd_tx.send(.ReconnectDemo) }
+            .ConnectDemo => { if !worker.let_go(.ConnectDemo) { report_lost_worker(mut s) } }
+            .Disconnect => { if !worker.let_go(.Disconnect) { report_lost_worker(mut s) } }
+            .ReconnectDemo => { if !worker.let_go(.ReconnectDemo) { report_lost_worker(mut s) } }
             .BrowseFolder { storage_id, parent } => {
-                let _ = worker.cmd_tx.send(.BrowseFolder { storage_id, parent })
+                tell_worker(mut s, worker, .BrowseFolder { session_gen: s.session_gen, storage_id, parent })
             }
-            .RefreshAll => { let _ = worker.cmd_tx.send(.RefreshCatalog) }
+            .RefreshAll => { tell_worker(mut s, worker, .RefreshCatalog) }
             .WantThumbs { items } => { if helpers.thumbs is .Some(t) { t.ask(s.session_gen, s.thumb_folder, move items) } }
             .WantStills { keep, stills } => { if helpers.previews is .Some(p) { p.ask(s.session_gen, keep, stills) } }
             .MakeThumb { want } => { if helpers.previews is .Some(p) { p.make_thumb(s.session_gen, s.thumb_folder, want) } }
@@ -699,7 +761,8 @@ priv fn execute_actions(
             .SeekVideo { at, exact } => { helpers.cinema.seek(at, exact, std.sys.Clock.now()) }
             .StartDownload { items, dest_dir, organize_by_date, policy, skip_journal } => {
                 worker.cancel.with { a => a.store(false, .Relaxed) }
-                let _ = worker.cmd_tx.send(.StartDownload {
+                tell_worker(mut s, worker, .StartDownload {
+                    session_gen: s.session_gen
                     items
                     dest_dir
                     organize_by_date
@@ -726,7 +789,7 @@ priv fn execute_actions(
                 if move picked is .Some(paths) && !paths.is_empty() {
                     s.dest_dir = paths[0].clone()
                     if s.conn is .Connected { serial, .. } {
-                        let _ = worker.cmd_tx.send(.SavePrefs {
+                        tell_worker(mut s, worker, .SavePrefs {
                             serial: serial.clone()
                             dest_dir: s.dest_dir.clone()
                             organize_by_date: s.organize_by_date
@@ -754,7 +817,7 @@ priv fn execute_actions(
                     s.backup_dir = paths[0].clone()
                     s.sync_plan = .None
                     if s.conn is .Connected { serial, .. } {
-                        let _ = worker.cmd_tx.send(.SavePrefs {
+                        tell_worker(mut s, worker, .SavePrefs {
                             serial: serial.clone()
                             dest_dir: s.dest_dir.clone()
                             organize_by_date: s.organize_by_date
@@ -763,7 +826,7 @@ priv fn execute_actions(
                         })
                         s.sync_scanning = true
                         worker.cancel.with { a => a.store(false, .Relaxed) }
-                        let _ = worker.cmd_tx.send(.ScanBackup {
+                        tell_worker(mut s, worker, .ScanBackup {
                             backup_dir: s.backup_dir.clone()
                             scope: s.backup_scope
                         })
@@ -773,11 +836,11 @@ priv fn execute_actions(
             }
             .ScanBackup { backup_dir, scope } => {
                 worker.cancel.with { a => a.store(false, .Relaxed) }
-                let _ = worker.cmd_tx.send(.ScanBackup { backup_dir, scope })
+                tell_worker(mut s, worker, .ScanBackup { backup_dir, scope })
             }
             .StartBackup { plan } => {
                 worker.cancel.with { a => a.store(false, .Relaxed) }
-                let _ = worker.cmd_tx.send(.RunBackup { plan })
+                tell_worker(mut s, worker, .RunBackup { session_gen: s.session_gen, plan })
             }
             .PickUploadFiles { storage_id, parent } => {
                 let picked: Option<Vec<str>> = try {
@@ -800,7 +863,7 @@ priv fn execute_actions(
                         total_files: paths.len()
                         current_file: paths[0].clone()
                     }
-                    let _ = worker.cmd_tx.send(.UploadFiles { paths, storage_id, parent })
+                    tell_worker(mut s, worker, .UploadFiles { session_gen: s.session_gen, paths, storage_id, parent })
                 }
             }
             .RevealInFinder { path } => {
@@ -813,22 +876,22 @@ priv fn execute_actions(
                 }
             }
             .CreateFolder { session_gen, storage_id, parent, name } => {
-                let _ = worker.cmd_tx.send(.CreateFolder { session_gen, storage_id, parent, name })
+                tell_worker(mut s, worker, .CreateFolder { session_gen, storage_id, parent, name })
             }
             .RenameObject { session_gen, handle, new_name } => {
-                let _ = worker.cmd_tx.send(.RenameObject { session_gen, handle, new_name })
+                tell_worker(mut s, worker, .RenameObject { session_gen, handle, new_name })
             }
             .DeleteObjects { session_gen, handles } => {
-                let _ = worker.cmd_tx.send(.DeleteObjects { session_gen, handles })
+                tell_worker(mut s, worker, .DeleteObjects { session_gen, handles })
             }
             .FreeSpace { session_gen, verified } => {
-                let _ = worker.cmd_tx.send(.FreeSpace { session_gen, verified })
+                tell_worker(mut s, worker, .FreeSpace { session_gen, verified })
             }
             .UpdateDemoFaults { disconnect_mid, split_headers, no_prop_list } => {
-                let _ = worker.cmd_tx.send(.SetDemoFaults { disconnect_mid, split_headers, no_prop_list })
+                tell_worker(mut s, worker, .SetDemoFaults { disconnect_mid, split_headers, no_prop_list })
             }
             .SavePrefs { serial, dest_dir, organize_by_date, backup_dir, backup_scope } => {
-                let _ = worker.cmd_tx.send(.SavePrefs { serial, dest_dir, organize_by_date, backup_dir, backup_scope })
+                tell_worker(mut s, worker, .SavePrefs { serial, dest_dir, organize_by_date, backup_dir, backup_scope })
             }
             .CheckForUpdates => {
                 if updater is .Some(u) { u.check_now() }

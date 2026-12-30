@@ -123,7 +123,7 @@ pub enum Modal {
     DrainReview
     BackupSync
     FreeSpaceConfirm
-    NewFolder
+    NewFolder { pub storage_id: u32, pub parent: u32 }
     Rename { pub handle: u32, pub old_name: str }
     DeleteConfirm { pub handles: Vec<u32> }
     FaultLab
@@ -184,6 +184,8 @@ pub enum Msg {
     PaletteQuery { pub query: str }
     PaletteMove { pub down: bool }
     PaletteRun
+    /// A click on a row of the palette or of a menu: close it, then do what the row says.
+    Choose { pub msg: Msg }
     // Transfers & Drain
     OpenDrainModal
     StartDrain
@@ -551,6 +553,18 @@ pub fn drainable(it: CatalogItem) -> bool {
         || it.folder_label == "Downloads"
 }
 
+/// Whether macOS can decode this file as a picture. Android reports RAW photos and AVIF without a
+/// format of their own, so for those the name decides.
+pub fn reads_as_photo(info: mtp.ObjectInfo) -> bool {
+    if info.is_image() { return true }
+    if info.is_folder() || info.is_video() { return false }
+    let name = std.text.ascii_lower_str(info.filename)
+    for ext in [".dng", ".avif", ".arw", ".cr2", ".cr3", ".nef", ".orf", ".pef", ".raf", ".rw2", ".srw"] {
+        if name.ends_with(ext) { return true }
+    }
+    false
+}
+
 /// Computes the concrete pre-flight Drain plan from every `drainable` file.
 pub fn compute_drain_plan(catalog: [CatalogItem]) -> DrainPlan {
     let plan = DrainPlan {}
@@ -576,20 +590,14 @@ pub fn compute_drain_plan(catalog: [CatalogItem]) -> DrainPlan {
     plan
 }
 
-/// Selected items in view order, wherever they were picked.
+/// Selected items in view order. A search can hide part of a selection without dropping it, and what is
+/// hidden is left alone until it is back in view.
 pub fn selected_items(s: AppState) -> Vec<CatalogItem> {
     let want: Set<u32> = Set.new()
     for i in 0..s.selected.len() { let _ = want.insert(s.selected[i]) }
     let out: Vec<CatalogItem> = []
     for i in 0..s.items.len() {
-        if want.contains(s.items[i].info.handle) {
-            out.push(s.items[i].clone())
-            let _ = want.remove(s.items[i].info.handle)
-        }
-    }
-    // A search or sort can hide part of a selection without dropping it.
-    for i in 0..s.catalog.len() {
-        if want.contains(s.catalog[i].info.handle) { out.push(s.catalog[i].clone()) }
+        if want.contains(s.items[i].info.handle) { out.push(s.items[i].clone()) }
     }
     out
 }

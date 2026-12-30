@@ -55,7 +55,7 @@ priv fn draw_next_step(s: AppState, p: Palette, surface: ui.Color, docked: bool,
 
     let (count, bytes) = selection_stats(s)
     if count > 0u64 {
-        bar_text(mut v, "${plural(count, "file")} selected", if s.selected.len() > count { "${transfer.format_bytes(bytes)}, folders are not copied" } else { transfer.format_bytes(bytes) }, p)
+        bar_text(mut v, "${plural(count, "file")} selected", if selected_items(s).len() > count { "${transfer.format_bytes(bytes)}, folders are not copied" } else { transfer.format_bytes(bytes) }, p)
         let undo: Vec<str> = if roomy { ["esc"] } else { [] }
         push_button(mut v, "clear", "Deselect", "", undo.view_of(), .Ghost, p, surface, .ClickAway)
         push_button(mut v, "copy", "Copy to Mac", "", ["⏎"], .Flow, p, surface, .CopySelectedToMac)
