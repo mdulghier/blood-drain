@@ -250,6 +250,28 @@ pub struct CandidateDevice {
     pub dev_ptr: u64
 }
 
+/// Takes another reference to `dev_ptr`, so the address cannot be reused for a different device until
+/// `unref_candidate` gives it back.
+pub fn retain_candidate(dev_ptr: u64) -> u64 needs { LibUsb } {
+    if dev_ptr == 0u64 { 0u64 } else { LibUsb.ref_device(dev_ptr) }
+}
+
+/// True while the very device behind a retained `dev_ptr` is still on the bus. A phone that is
+/// replugged or switches its USB mode comes back as a new device, even under the same name and port.
+pub fn is_attached(ctx: u64, dev_ptr: u64) -> bool needs { LibUsb, std.Unsafe } {
+    if ctx == 0u64 || dev_ptr == 0u64 { return false }
+    let list_ptr: u64 = 0u64
+    let count = LibUsb.get_device_list(ctx, mut list_ptr)
+    // Not being able to look is no sign that it left.
+    if count < 0i64 || list_ptr == 0u64 { return true }
+    defer LibUsb.free_device_list(list_ptr, 1i32)
+    let devs = std.ffi.Ptr.from_raw<u64>(list_ptr)
+    for i in 0..count.to_u64() {
+        if devs.add(i).read() == dev_ptr { return true }
+    }
+    false
+}
+
 /// Returns true if the active configuration exposes any non-phone peripheral class
 /// (Mass Storage 0x08, Audio 0x01, HID 0x03, Video 0x0E) so Samsung SSDs / webcams / mice
 /// are never misdiagnosed as Charging-only Android phones.

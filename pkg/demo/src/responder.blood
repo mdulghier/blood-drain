@@ -669,30 +669,21 @@ priv fn dispatch_command(mut r: Responder, op: u16, tx_id: u32, move params: Vec
                 return
             }
             let parent = if params.len() > 0u64 { params[0] } else { 0u32 }
+            let want = if params.len() > 2u64 { params[2] } else { 0xFFFFFFFFu32 }
             let out = std.bytes.Bytes.new()
             let count: u32 = 0u32
             let body = std.bytes.Bytes.new()
             for i in 0..r.objects.len() {
                 let o = r.objects[i].info
                 if o.parent == parent {
-                    // Emit 7 standard properties per child
-                    push_prop_u32(mut body, o.handle, ptp.PROP_STORAGE_ID, o.storage_id)
-                    push_prop_u16(mut body, o.handle, ptp.PROP_OBJECT_FORMAT, o.format)
-                    push_prop_u64(mut body, o.handle, ptp.PROP_OBJECT_SIZE, o.size)
-                    push_prop_u32(mut body, o.handle, ptp.PROP_PARENT_OBJECT, o.parent)
-                    push_prop_str(mut body, o.handle, ptp.PROP_OBJECT_FILE_NAME, o.filename)
-                    push_prop_str(mut body, o.handle, ptp.PROP_DATE_CREATED, o.capture_date)
-                    push_prop_str(mut body, o.handle, ptp.PROP_DATE_MODIFIED, o.modified_date)
-                    count += 7u32
-                    if o.image_width > 0u32 {
-                        push_prop_u32(mut body, o.handle, ptp.PROP_WIDTH, o.image_width)
-                        push_prop_u32(mut body, o.handle, ptp.PROP_HEIGHT, o.image_height)
-                        count += 2u32
-                    }
-                    if o.duration_ms > 0u32 {
-                        push_prop_u32(mut body, o.handle, ptp.PROP_DURATION, o.duration_ms)
-                        count += 1u32
-                    }
+                    let all = want == 0xFFFFFFFFu32
+                    if all || want == ptp.PROP_STORAGE_ID.to_u32() { push_prop_u32(mut body, o.handle, ptp.PROP_STORAGE_ID, o.storage_id); count += 1u32 }
+                    if all || want == ptp.PROP_OBJECT_FORMAT.to_u32() { push_prop_u16(mut body, o.handle, ptp.PROP_OBJECT_FORMAT, o.format); count += 1u32 }
+                    if all || want == ptp.PROP_OBJECT_SIZE.to_u32() { push_prop_u64(mut body, o.handle, ptp.PROP_OBJECT_SIZE, o.size); count += 1u32 }
+                    if all || want == ptp.PROP_PARENT_OBJECT.to_u32() { push_prop_u32(mut body, o.handle, ptp.PROP_PARENT_OBJECT, o.parent); count += 1u32 }
+                    if all || want == ptp.PROP_OBJECT_FILE_NAME.to_u32() { push_prop_str(mut body, o.handle, ptp.PROP_OBJECT_FILE_NAME, o.filename); count += 1u32 }
+                    if all || want == ptp.PROP_DATE_CREATED.to_u32() { push_prop_str(mut body, o.handle, ptp.PROP_DATE_CREATED, o.capture_date); count += 1u32 }
+                    if all || want == ptp.PROP_DATE_MODIFIED.to_u32() { push_prop_str(mut body, o.handle, ptp.PROP_DATE_MODIFIED, o.modified_date); count += 1u32 }
                 }
             }
             out.push_u32_le(count)

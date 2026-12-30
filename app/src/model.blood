@@ -150,6 +150,15 @@ pub enum Msg {
     LeaveSearch
     ToggleTheme
     ToggleInspector
+    // Preview
+    /// Space: look at the file under the cursor, or stop looking.
+    TogglePreview
+    OpenPreview { pub handle: u32 }
+    ClosePreview
+    TogglePlay
+    ToggleMute
+    /// Drags the playhead to a part of the length. `done` when it is let go.
+    Scrub { pub to: f32, pub done: bool }
     Refresh
     // Selection, keyboard cursor & menus
     ClickItem { pub handle: u32, pub pick: Pick }
@@ -213,6 +222,32 @@ pub enum Msg {
     Quit
 }
 
+/// A photo ready to be shown at full size.
+@derive(Copy, Eq, Show)
+pub struct ShownStill {
+    pub handle: u32
+    /// None when the file could not be read as a photo.
+    pub image: ui.ImageId
+    pub longest: u32
+    pub shape: f32
+    pub full_w: u32
+    pub full_h: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct VideoState {
+    /// The video that is open, or 0.
+    pub handle: u32 = 0u32
+    pub showing: bool = false
+    pub failed: bool = false
+    pub playing: bool = false
+    pub muted: bool = false
+    pub at: f32 = 0.0
+    pub length: f32 = 0.0
+    /// Where the playhead is being dragged to, as a part of the length.
+    pub scrub: Option<f32> = .None
+}
+
 /// Complete UI state owned by the main thread.
 pub struct AppState {
     pub dark: bool = true
@@ -231,6 +266,10 @@ pub struct AppState {
     pub folder_items: Vec<CatalogItem> = []
     pub crumbs: Vec<Crumb> = []
     pub loading: bool = false
+    /// Files read and files known so far, while the library is being read.
+    pub reading: Option<(u64, u64)> = .None
+    /// From the phone answering until its files are known. The opening screen stays until then.
+    pub opening: bool = false
     /// `visible_items` as of the last change; drawing, navigation and thumbnails all read this.
     pub items: Vec<CatalogItem> = []
     /// Files per `library()` entry.
@@ -257,11 +296,29 @@ pub struct AppState {
     pub palette_scroll_to: Option<f32> = .None
     /// Today as `YYYYMMDD` in the Mac's time zone.
     pub today: u64 = 0u64
+    /// Pixels per point of the display the window is on.
+    pub pixels: f32 = 2.0
+    /// The file in the preview, and the full-size photos around it.
+    pub preview: Option<u32> = .None
+    pub stills: Vec<ShownStill> = []
+    pub video: VideoState = VideoState {}
     /// True once the window has real glass behind it for the sidebar to show.
     pub glass: bool = false
     /// Uploaded Metal GPU thumbnail textures keyed by MTP object handle.
     pub thumb_ids: Map<u32, ui.ImageId> = Map.new()
-    pub thumb_requested: Set<u32> = Set.new()
+    /// The thumbnails last asked for, and the first item that was on screen then.
+    pub thumb_wanted: Set<u32> = Set.new()
+    pub thumb_top: u64 = 0u64
+    /// Files the phone has no thumbnail for.
+    pub no_thumb: Set<u32> = Set.new()
+    /// Width over height of the thumbnails seen so far. Phones report made-up sizes for many photos.
+    pub shapes: Map<u32, f32> = Map.new()
+    /// Shapes that arrived for files above the top of the screen. Using them right away would move
+    /// what the user is looking at.
+    pub late_shapes: Vec<(u32, f32)> = []
+    /// Where thumbnails are kept, and the folder of the connected phone in it.
+    pub cache_dir: str = ""
+    pub thumb_folder: str = ""
     /// Upload order, oldest first, for evicting textures that scrolled far away.
     pub thumb_order: Vec<u32> = []
     pub pending_release_images: Vec<ui.ImageId> = []
@@ -307,7 +364,14 @@ pub enum AppAction {
     ReconnectDemo
     BrowseFolder { pub storage_id: u32, pub parent: u32 }
     RefreshAll
-    RequestThumb { pub handle: u32 }
+    WantThumbs { pub items: Vec<ThumbWant> }
+    WantStills { pub keep: Vec<u32>, pub stills: Vec<StillWant> }
+    MakeThumb { pub want: ThumbWant }
+    PlayVideo { pub handle: u32, pub size: u64, pub mime: str }
+    StopVideo
+    SetPlaying { pub on: bool }
+    SetMuted { pub on: bool }
+    SeekVideo { pub at: f32, pub exact: bool }
     StartDownload {
         pub items: Vec<mtp.ObjectInfo>
         pub dest_dir: str

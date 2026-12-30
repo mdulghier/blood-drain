@@ -1,0 +1,51 @@
+/// The system calls behind photos and videos, and the few conversions they need.
+namespace media
+
+/// An object owned by macOS. Whoever gets one from a `create`, `copy` or `retain` call releases it.
+/// All others live until the pool around the call is drained.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Ref { priv raw: u64 }
+
+/// `CMTime`.
+@repr(C)
+@derive(Copy)
+pub struct Time { value: i64, timescale: i32, flags: u32, epoch: i64 }
+
+/// `CGRect` and `CGSize`.
+@repr(C)
+@derive(Copy)
+pub struct Frame { x: f64, y: f64, w: f64, h: f64 }
+
+@repr(C)
+@derive(Copy)
+pub struct Extent { w: f64, h: f64 }
+
+pub shareable extern service Native {
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush";
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop";
+    fn retain(obj: Ref) -> Ref = "objc_retain";
+    fn release(obj: Ref) = "CFRelease";
+
+    fn data_create(alloc: u64, bytes: [u8]) -> Option<Ref> = "CFDataCreate";
+    fn source_create(data: Ref, options: u64) -> Option<Ref> = "CGImageSourceCreateWithData";
+    fn thumbnail_create(source: Ref, index: u64, options: Ref) -> Option<Ref> = "CGImageSourceCreateThumbnailAtIndex";
+    fn properties_copy(source: Ref, index: u64, options: u64) -> Option<Ref> = "CGImageSourceCopyPropertiesAtIndex";
+    fn image_width(image: Ref) -> u64 = "CGImageGetWidth";
+    fn image_height(image: Ref) -> u64 = "CGImageGetHeight";
+    fn color_space_create(name: Ref) -> Option<Ref> = "CGColorSpaceCreateWithName";
+    fn bitmap_create(@ptr mut data: [u8], w: u64, h: u64, bits: u64, row: u64, space: Ref, info: u32) -> Option<Ref> = "CGBitmapContextCreate";
+    fn draw_image(ctx: Ref, move rect: Frame, image: Ref) = "CGContextDrawImage";
+    fn time_make(seconds: f64, scale: i32) -> Time = "CMTimeMakeWithSeconds";
+    fn time_seconds(move t: Time) -> f64 = "CMTimeGetSeconds";
+
+    @objc_class("NSString") fn string_class() -> Ref;
+    @objc_class("NSNumber") fn number_class() -> Ref;
+    @objc_class("NSMutableDictionary") fn dictionary_class() -> Ref;
+    @objc("stringWithUTF8String:") fn string(cls: Ref, text: std.ffi.CStr) -> Ref;
+    @objc("numberWithInt:") fn number(cls: Ref, v: i32) -> Ref;
+    @objc("dictionary") fn dictionary(cls: Ref) -> Ref;
+    @objc("setObject:forKey:") fn set_object(dict: Ref, obj: Ref, key: Ref);
+    @objc("objectForKey:") fn object_for(dict: Ref, key: Ref) -> Option<Ref>;
+    @objc("intValue") fn int_value(number: Ref) -> i32;
+}

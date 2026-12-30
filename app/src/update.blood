@@ -16,6 +16,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 priv fn to_top(mut s: AppState) {
+    use_late_shapes(mut s)
     s.view_gen += 1u64
     s.scroll_y = 0.0
     s.scroll_to = .None
@@ -203,6 +204,37 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleInspector => {
             s.inspector_open = !s.inspector_open
         }
+        .TogglePreview => {
+            if s.preview.is_some() {
+                close_preview(mut s)
+            } else {
+                let at: Option<u32> = if s.cursor.is_some() { s.cursor } else if !s.selected.is_empty() { .Some(s.selected[0]) } else if !s.items.is_empty() { .Some(s.items[0].info.handle) } else { .None }
+                if at is .Some(handle) { open_preview(mut s, handle) }
+            }
+        }
+        .OpenPreview { handle } => {
+            s.menu = .None
+            open_preview(mut s, handle)
+        }
+        .ClosePreview => { close_preview(mut s) }
+        .TogglePlay => {
+            if s.video.handle == 0u32 || s.video.failed { return }
+            // At the end, play means again.
+            if !s.video.playing && s.video.length > 0.0 && s.video.at >= s.video.length - 0.15 { s.pending_actions.push(.SeekVideo { at: 0.0, exact: true }) }
+            s.video.playing = !s.video.playing
+            s.pending_actions.push(.SetPlaying { on: s.video.playing })
+        }
+        .ToggleMute => {
+            s.video.muted = !s.video.muted
+            s.pending_actions.push(.SetMuted { on: s.video.muted })
+        }
+        .Scrub { to, done } => {
+            if s.video.length <= 0.0 { return }
+            let part = ui.clamp01(to)
+            s.video.scrub = if done { .None } else { .Some(part) }
+            s.video.at = part * s.video.length
+            s.pending_actions.push(.SeekVideo { at: s.video.at, exact: done })
+        }
         .Refresh => {
             if s.conn is .Connected { .. } {
                 s.loading = true
@@ -226,8 +258,7 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     s.nav_chosen = true
                     open_folder(mut s, it.info.storage_id, handle, it.info.filename)
                 } else {
-                    s.pick(handle, .Only)
-                    s.inspector_open = true
+                    open_preview(mut s, handle)
                 }
             }
         }
@@ -241,6 +272,12 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.index_of(.Some(handle)) is .Some(ix) { reveal(mut s, ix) }
         }
         .MoveCursor { step, extend } => {
+            if s.preview.is_some() {
+                // The preview follows the cursor, so closing it leaves you at the file you ended on.
+                move_cursor(mut s, step, false)
+                if s.cursor is .Some(handle) { open_preview(mut s, handle) }
+                return
+            }
             move_cursor(mut s, step, extend)
         }
         .Primary => {
@@ -317,6 +354,8 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.modal = .None
             } else if !(s.menu is .None) {
                 s.menu = .None
+            } else if s.preview.is_some() {
+                close_preview(mut s)
             } else if !s.search.is_empty() {
                 s.search = ""
             } else if !s.selected.is_empty() {
@@ -592,11 +631,103 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
     // The worker drops queued thumbnails when it takes on other work, so ask again for any that
     // never arrived.
-    let resets_thumbs = !(ev is .Notice { .. }) && !(ev is .UpdateChanged { .. })
     fold_event(mut s, move ev)
     refresh_view(mut s)
-    if resets_thumbs { forget_missing_thumbs(mut s) }
     queue_visible_thumbs(mut s)
+}
+
+/// Shows `handle` large and makes it the selection.
+pub fn open_preview(mut s: AppState, handle: u32) {
+    let .Some(it) = s.find_item(handle) else { return }
+    s.pick(handle, .Only)
+    if s.index_of(.Some(handle)) is .Some(ix) { reveal(mut s, ix) }
+    if s.preview == .Some(handle) { return }
+    s.preview = .Some(handle)
+    stop_video(mut s)
+    if it.info.is_video() {
+        let mime = video_mime(it.info.filename)
+        s.video.handle = handle
+        s.video.failed = mime.is_empty() || s.progress.active
+        if !s.video.failed { s.pending_actions.push(.PlayVideo { handle, size: it.info.size, mime }) }
+    }
+    ask_for_stills(mut s)
+}
+
+pub fn close_preview(mut s: AppState) {
+    if s.preview.is_none() { return }
+    s.preview = .None
+    stop_video(mut s)
+    drop_stills(mut s, [])
+    s.pending_actions.push(.WantStills { keep: [], stills: [] })
+}
+
+priv fn stop_video(mut s: AppState) {
+    if s.video.handle != 0u32 { s.pending_actions.push(.StopVideo) }
+    s.video = VideoState { muted: s.video.muted }
+}
+
+/// Releases the full-size photos that are not in `keep`.
+priv fn drop_stills(mut s: AppState, keep: Vec<u32>) {
+    let left: Vec<ShownStill> = []
+    for i in 0..s.stills.len() {
+        if keep.contains(s.stills[i].handle) { left.push(s.stills[i]) }
+        else if !s.stills[i].image.is_none() { s.pending_release_images.push(s.stills[i].image) }
+    }
+    s.stills = move left
+}
+
+pub fn shown_still(s: AppState, handle: u32) -> Option<ShownStill> {
+    for i in 0..s.stills.len() { if s.stills[i].handle == handle { return .Some(s.stills[i]) } }
+    .None
+}
+
+/// Asks for the photo in the preview and for the ones before and after it, so that stepping through is
+/// instant. Runs again when the window grows and the photo needs more pixels.
+pub fn ask_for_stills(mut s: AppState) {
+    let .Some(handle) = s.preview else { return }
+    let .Some(ix) = s.index_of(.Some(handle)) else { return }
+    let near: Vec<u64> = [ix]
+    if ix + 1u64 < s.items.len() { near.push(ix + 1u64) }
+    if ix > 0u64 { near.push(ix - 1u64) }
+    let keep: Vec<u32> = []
+    let stills: Vec<StillWant> = []
+    for i in near {
+        let it = s.items[i]
+        if !it.info.is_image() { continue }
+        keep.push(it.info.handle)
+        let longest = still_pixels(s, it)
+        if shown_still(s, it.info.handle) is .Some(have) && (have.image.is_none() || have.longest * 5u32 >= longest * 4u32) { continue }
+        stills.push(StillWant { handle: it.info.handle, size: it.info.size, longest })
+    }
+    drop_stills(mut s, keep)
+    s.pending_actions.push(.WantStills { keep, stills })
+}
+
+/// Takes over a photo that was decoded for the preview.
+pub fn keep_still(mut s: AppState, still: ShownStill) {
+    let left: Vec<ShownStill> = []
+    for i in 0..s.stills.len() {
+        if s.stills[i].handle != still.handle { left.push(s.stills[i]) }
+        else if !s.stills[i].image.is_none() { s.pending_release_images.push(s.stills[i].image) }
+    }
+    left.push(still)
+    s.stills = move left
+}
+
+priv fn want_for(it: CatalogItem) -> ThumbWant {
+    ThumbWant { handle: it.info.handle, key: thumb_key(it.info), size: it.info.size, video: it.info.is_video(), mime: video_mime(it.info.filename) }
+}
+
+/// Whether to look for a phone again. `attached` tells if the device last opened is still on the bus.
+/// It leaves without a word when the phone changes its USB mode, so being connected proves nothing.
+pub fn needs_scan(s: AppState, attached: bool) -> bool {
+    // A running copy notices by itself and reports what is left.
+    if s.progress.active { return false }
+    match s.conn {
+        .NoDevice | .Scanning => true
+        .ChargingOnly { .. } | .InterfaceBusy { .. } => !attached
+        .Connected { is_demo, .. } => !is_demo && !attached
+    }
 }
 
 /// On the first files from a phone, open on what is new, or on the photos when nothing is.
@@ -610,11 +741,26 @@ priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
     match move ev {
         .ConnChanged { state } => {
             s.loading = false
-            if !(state is .Connected { .. }) { s.progress.active = false }
+            if !(state is .Connected { .. }) {
+                s.progress.active = false
+                s.opening = false
+                s.reading = .None
+                s.menu = .None
+                close_preview(mut s)
+                // A Drain says what is left to copy. Anything else was about files that are gone.
+                if s.modal != .DrainReview { s.modal = .None }
+            }
             s.conn = move state
         }
         .DeviceLoaded { session_gen, conn, storages, catalog, root_items, pref } => {
             s.loading = catalog.is_empty()
+            s.opening = catalog.is_empty()
+            s.reading = .None
+            close_preview(mut s)
+            s.shapes = Map.new()
+            s.late_shapes.clear()
+            s.no_thumb = Set.new()
+            s.thumb_folder = if conn is .Connected { is_demo: false, serial, .. } && !s.cache_dir.is_empty() { thumb_folder(s.cache_dir, serial) } else { "" }
             s.session_gen = session_gen
             s.conn = move conn
             s.storages = move storages
@@ -656,13 +802,45 @@ priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
         .CatalogUpdated { session_gen, storages, catalog } => {
             if session_gen != s.session_gen { return }
             s.loading = false
+            s.opening = false
+            s.reading = .None
+            use_late_shapes(mut s)
             s.storages = move storages
             s.catalog = move catalog
             s.drain_plan = compute_drain_plan(s.catalog.view_of())
             choose_first_view(mut s)
         }
+        .IndexProgress { session_gen, done, total } => {
+            if session_gen == s.session_gen { s.reading = .Some((done, total)) }
+        }
+        .ThumbMissing { session_gen, handle } => {
+            if session_gen != s.session_gen { return }
+            let _ = s.no_thumb.insert(handle)
+            // The Mac can make one from the file itself.
+            if s.find_item(handle) is .Some(it) && (it.info.is_video() || it.info.size <= 60000000u64) {
+                s.pending_actions.push(.MakeThumb { want: want_for(it) })
+            }
+        }
+        .Removed { session_gen, handles } => {
+            if session_gen != s.session_gen { return }
+            s.loading = false
+            let gone: Set<u32> = Set.new()
+            for i in 0..handles.len() { let _ = gone.insert(handles[i]) }
+            s.catalog.retain { it => !gone.contains(it.info.handle) }
+            s.folder_items.retain { it => !gone.contains(it.info.handle) }
+            s.selected.retain { h => !gone.contains(h) }
+            s.drain_plan = compute_drain_plan(s.catalog.view_of())
+        }
+        .Renamed { session_gen, handle, name } => {
+            if session_gen != s.session_gen { return }
+            s.loading = false
+            for i in 0..s.catalog.len() { if s.catalog[i].info.handle == handle { s.catalog[i].info.filename = name.clone() } }
+            for i in 0..s.folder_items.len() { if s.folder_items[i].info.handle == handle { s.folder_items[i].info.filename = name.clone() } }
+            s.drain_plan = compute_drain_plan(s.catalog.view_of())
+        }
         .TransferFinished { receipt } => {
             if receipt.session_gen != s.session_gen { return }
+            mark_imported(mut s, receipt.verified.view_of())
             s.progress.active = false
             if receipt.disconnected {
                 // Transition to disconnected so macOS USB auto-poll resumes immediately!
@@ -698,6 +876,16 @@ priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
     }
 }
 
+/// Files that were just copied are on the Mac now. The phone need not be read again to know that.
+priv fn mark_imported(mut s: AppState, copied: [transfer.VerifiedOrigin]) {
+    if copied.is_empty() { return }
+    let done: Set<u32> = Set.new()
+    for i in 0..copied.len() { let _ = done.insert(copied[i].handle) }
+    for i in 0..s.catalog.len() { if done.contains(s.catalog[i].info.handle) { s.catalog[i].imported = true } }
+    for i in 0..s.folder_items.len() { if done.contains(s.folder_items[i].info.handle) { s.folder_items[i].imported = true } }
+    s.drain_plan = compute_drain_plan(s.catalog.view_of())
+}
+
 /// Schedules GPU texture release for all cached thumbnails on disconnect/device switch.
 priv fn release_cached_thumbs(mut s: AppState) {
     s.thumb_ids.for_each { _, img_id =>
@@ -706,20 +894,18 @@ priv fn release_cached_thumbs(mut s: AppState) {
         }
     }
     s.thumb_ids = Map.new()
-    s.thumb_requested.clear()
+    s.thumb_wanted = Set.new()
     s.thumb_order.clear()
 }
 
-priv fn forget_missing_thumbs(mut s: AppState) {
-    s.thumb_requested = Set.new()
-    for i in 0..s.thumb_order.len() { let _ = s.thumb_requested.insert(s.thumb_order[i]) }
-}
-
 /// The rows on screen and the declared overscan, as item indices.
-pub fn window_items(s: AppState) -> (u64, u64) {
+pub fn window_items(s: AppState) -> (u64, u64) { items_within(s, OVERSCAN) }
+
+/// The items on screen and up to `margin` points above and below it.
+priv fn items_within(s: AppState, margin: f32) -> (u64, u64) {
     let n = s.items.len()
-    let top = s.scroll_y - OVERSCAN
-    let bottom = s.scroll_y + content_height(s.win_h) + OVERSCAN
+    let top = s.scroll_y - margin
+    let bottom = s.scroll_y + content_height(s.win_h) + margin
     if s.view_mode == .List {
         let first = std.num.max<f32>((top - LIST_HEAD) / LIST_ROW, 0.0).to_u64()
         let last = std.num.max<f32>((bottom - LIST_HEAD) / LIST_ROW + 1.0, 0.0).to_u64()
@@ -742,36 +928,62 @@ pub fn window_items(s: AppState) -> (u64, u64) {
 /// The grid as it is laid out right now. Shared by drawing, arrow keys and thumbnails.
 pub fn current_flow(s: AppState) -> Flow {
     let width = content_width(s.win_w, s.inspector_open) - GRID_PAD * 2.0
-    gallery_flow(s.items.view_of(), width, s.sort_by == .DateDesc)
+    gallery_flow(s.items.view_of(), s.shapes, width, s.sort_by == .DateDesc)
 }
 
-/// Queues thumbnail fetches for the files near the viewport that have none yet.
+/// Asks for the thumbnails in and around the view: what is on screen first, then what comes next, then
+/// what was scrolled past.
 pub fn queue_visible_thumbs(mut s: AppState) {
-    if !(s.conn is .Connected { .. }) { return }
-    let (first, last) = window_items(s)
-    let queued: u64 = 0u64
-    for i in first..last {
-        if queued >= 48u64 { break }
-        let handle = s.items[i].info.handle
-        let media = s.items[i].info.is_image() || s.items[i].info.is_video()
-        if media && !s.thumb_requested.contains(handle) {
-            let _ = s.thumb_requested.insert(handle)
-            s.pending_actions.push(.RequestThumb { handle })
-            queued += 1u64
+    if !(s.conn is .Connected { .. }) || s.opening || s.items.is_empty() { return }
+    let order: Vec<u64> = []
+    let top = 0u64
+    if s.index_of(s.preview) is .Some(ix) {
+        // The strip below the preview.
+        top = ix
+        order.push(ix)
+        for d in 1u64..STRIP_REACH + 1u64 {
+            if ix + d < s.items.len() { order.push(ix + d) }
+            if ix >= d { order.push(ix - d) }
         }
+    } else {
+        let (first, last) = window_items(s)
+        let (seen, end) = items_within(s, 0.0)
+        top = std.num.max<u64>(seen, first)
+        for i in top..last { order.push(i) }
+        for back in 0..(top - first) { order.push(top - 1u64 - back) }
+        let _ = end
     }
+    let wants: Vec<ThumbWant> = []
+    let fresh = top != s.thumb_top
+    for i in order {
+        let it = s.items[i]
+        let handle = it.info.handle
+        if !it.info.is_image() && !it.info.is_video() { continue }
+        if s.thumb_ids.lookup(handle).is_some() || s.no_thumb.contains(handle) { continue }
+        if !s.thumb_wanted.contains(handle) { fresh = true }
+        wants.push(want_for(it))
+    }
+    if !fresh || wants.is_empty() { return }
+    s.thumb_top = top
+    s.thumb_wanted = Set.new()
+    for i in 0..wants.len() { let _ = s.thumb_wanted.insert(wants[i].handle) }
+    s.pending_actions.push(.WantThumbs { items: move wants })
 }
+
+/// Files to each side of the one in the preview that its strip shows at most.
+pub const STRIP_REACH: u64 = 16u64
 
 priv const THUMBS_KEPT: u64 = 360u64
 
 /// Records an uploaded thumbnail and releases the oldest ones that are far from the viewport.
-pub fn keep_thumb(mut s: AppState, handle: u32, id: ui.ImageId) {
+pub fn keep_thumb(mut s: AppState, handle: u32, id: ui.ImageId, shape: f32) {
     if s.thumb_ids.lookup(handle) is .Some(old) && !old.is_none() {
         s.pending_release_images.push(old)
     } else {
         s.thumb_order.push(handle)
     }
     s.thumb_ids.insert(handle, id)
+    learn_shape(mut s, handle, shape)
     if s.thumb_order.len() <= THUMBS_KEPT { return }
     let near: Set<u32> = Set.new()
     let (first, last) = window_items(s)
@@ -781,10 +993,30 @@ pub fn keep_thumb(mut s: AppState, handle: u32, id: ui.ImageId) {
         let old = s.thumb_order[i]
         if near.contains(old) || s.is_selected(old) { i += 1u64; continue }
         let _ = s.thumb_order.try_remove(i)
-        let _ = s.thumb_requested.remove(old)
+        let _ = s.thumb_wanted.remove(old)
         if s.thumb_ids.lookup(old) is .Some(gone) && !gone.is_none() { s.pending_release_images.push(gone) }
         let _ = s.thumb_ids.remove(old)
     }
+}
+
+/// Rows are filled from the top, so a new shape moves only what comes after it. Below the top of the
+/// screen that is mostly tiles still waiting for their picture. Above it, it would push everything in
+/// view around, so there it waits for the next time the view is laid out from scratch.
+priv fn learn_shape(mut s: AppState, handle: u32, shape: f32) {
+    if s.shapes.lookup(handle).is_some() { return }
+    if s.scroll_y > 1.0 && s.view_mode == .Grid && s.index_of(.Some(handle)) is .Some(ix) {
+        let (seen, _) = items_within(s, 0.0)
+        if ix < seen { s.late_shapes.push((handle, shape)); return }
+    }
+    s.shapes.insert(handle, shape)
+}
+
+pub fn use_late_shapes(mut s: AppState) {
+    for i in 0..s.late_shapes.len() {
+        let (handle, shape) = s.late_shapes[i]
+        s.shapes.insert(handle, shape)
+    }
+    s.late_shapes.clear()
 }
 
 pub fn current_folder_handle(s: AppState) -> u32 {

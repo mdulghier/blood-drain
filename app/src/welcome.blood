@@ -6,7 +6,7 @@ priv fn draw_welcome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let h = v.height()
     let charging = s.conn is .ChargingOnly { .. }
     let busy = s.conn is .InterfaceBusy { .. }
-    let reading = s.loading
+    let reading = s.loading || s.opening
     let stuck = charging || busy
     let phone_h = std.num.min<f32>(h * 0.66, 520.0)
     let phone_w = phone_h * 0.487
@@ -20,7 +20,9 @@ priv fn draw_welcome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         v.row("phone_at", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: phone_x, top: phone_y } }) { mut v =>
             // Colorless while the phone is there but cannot share. Ember means it can flow.
             let tint: Option<ui.Color> = if stuck { .Some(p.tint(p.base, if p.dark { 0.30 } else { 0.22 })) } else { .None }
-            draw_vessel(mut v, "phone", phone_w, phone_h, 0.64, reading, tint, p, p.base)
+            // It runs low while the phone opens, then fills as the files are read.
+            let level = if !reading { 0.64 } else if s.reading is .Some((done, total)) { 0.08 + 0.92 * read_part(done, total) } else { 0.08 }
+            draw_vessel(mut v, "phone", phone_w, phone_h, v.spring("level", level, motion.REFLOW), reading, tint, p, p.base)
         }
         v.col("words", ui.Box { w: .Fixed { pt: w * 0.5 }, h: .Fill, justify: .Center, pad: ui.Insets { left: std.num.max<f32>(w * 0.085, 64.0), bottom: 18.0 } }) { mut v =>
             welcome_words(s, charging, busy, reading, p, mut v)
@@ -42,8 +44,14 @@ priv fn draw_welcome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+pub fn read_part(done: u64, total: u64) -> f32 {
+    if total == 0u64 { 1.0 } else { ui.clamp01(done.to_f32() / total.to_f32()) }
+}
+
 priv fn welcome_words(s: AppState, charging: bool, busy: bool, reading: bool, p: Palette, mut v: ui.View<Msg>) {
-    let (title, detail) = if reading {
+    let (title, detail) = if reading && s.reading is .Some((done, total)) && total > 0u64 {
+        ("Reading your files", "${grouped(done)} of ${grouped(total)}")
+    } else if reading {
         ("Opening your phone", "Keep it unlocked for a moment.")
     } else if charging {
         ("Your phone is only charging", "Android needs your permission before it shares files.")
@@ -55,15 +63,12 @@ priv fn welcome_words(s: AppState, charging: bool, busy: bool, reading: bool, p:
         ("Plug in your phone", "Everything new on it, copied to your Mac.")
     }
     let head = v.style(ui.Style { font: ui.Font { line_height: 42.0, ..ui.Font.sized(36.0, ui.FACE_SEMIBOLD) }, color: .Some(p.text) })
-    let body = ink(mut v, 15.0, ui.FACE_REGULAR, p.text2)
+    let body = v.style(ui.Style { font: figures(15.0, ui.FACE_REGULAR), color: .Some(p.text2) })
     v.text_box("title", title, .Fill, .Hug, head)
     v.describe_heading()
     v.spacer("a", .Fill, .Fixed { pt: 8.0 })
     v.text_box("detail", detail, .Fill, .Hug, body)
-    if reading {
-        v.row("wait", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 26.0 } }) { mut v => ui.kit.spinner(mut v, "spin", 18.0, p.text3) }
-        return
-    }
+    if reading { return }
     v.spacer("b", .Fill, .Fixed { pt: 30.0 })
     let steps: [str; 3] = if charging {
         ["Unlock the phone and swipe down from the top", "Tap “Charging this device via USB”", "Choose “File transfer”"]

@@ -1,0 +1,282 @@
+/// Plays videos off the phone without copying them first. The system's player wants an address, so
+/// this answers one on this Mac only, and fetches just the parts the player asks for over USB.
+namespace blood_drain
+
+/// A video that may be read right now. Only who knows `token` gets to it.
+@derive(Eq, Show)
+pub struct Stream {
+    pub token: str
+    pub session_gen: u64
+    pub handle: u32
+    pub size: u64
+    pub mime: str
+}
+
+pub linear struct StreamServer {
+    pub port: u16
+    pub streams: std.sync.Shared<std.sync.Mutex<Vec<Stream>>>
+    quit: std.sync.Shared<std.sync.Atomic<bool>>
+    thread: std.sys.Thread<()>
+}
+
+linear struct ServerArgs {
+    listener: std.os.Fd
+    link: PhoneLink
+    streams: std.sync.Shared<std.sync.Mutex<Vec<Stream>>>
+    quit: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// How other threads reach the phone.
+pub linear struct PhoneLink {
+    pub reads: std.sync.Sink<ReadReq>
+    pub cmds: std.sync.Sink<WorkerCmd>
+}
+
+pub fn PhoneLink.share(l: PhoneLink) -> PhoneLink { PhoneLink { reads: l.reads.share(), cmds: l.cmds.share() } }
+
+pub fn PhoneLink.release(move l: PhoneLink) {
+    let PhoneLink { reads, cmds } = move l
+    std.sync.Sink.release(move reads)
+    std.sync.Sink.release(move cmds)
+}
+
+pub fn PhoneLink.read(l: PhoneLink, session_gen: u64, handle: u32, offset: u64, len: u32) -> Option<Vec<u8>> {
+    read_phone(l.reads, l.cmds, session_gen, handle, offset, len)
+}
+
+/// What the player is told a file is. Empty for formats it cannot play.
+pub fn video_mime(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".mp4") || low.ends_with(".m4v") { "video/mp4" }
+    else if low.ends_with(".mov") { "video/quicktime" }
+    else if low.ends_with(".3gp") || low.ends_with(".3g2") { "video/3gpp" }
+    else { "" }
+}
+
+/// Listens on a free port of the loopback address. Nothing outside this Mac can connect.
+pub fn start_streams(move link: PhoneLink) -> Option<StreamServer> needs { std.sys.Net, std.sys.Threads, std.sys.Clock } {
+    let bound: Option<std.os.Fd> = try { .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?) } catch { _ => .None }
+    let .Some(listener) = move bound else { link.release(); return .None }
+    let port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)? } catch { _ => () }
+    let streams = std.sync.Shared.new_mutex<Vec<Stream>>([])
+    let quit = std.sync.Shared.new_atomic(false)
+    let args = ServerArgs { listener: move listener, link: move link, streams: streams.share(), quit: quit.share() }
+    let started = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("blood-drain-stream") }) { move a => serve(move a) }
+    match move started {
+        .Ok(thread) => .Some(StreamServer { port, streams: move streams, quit: move quit, thread: move thread })
+        .Err(e) => {
+            end_server(move e.arg)
+            std.sync.Shared.release_mutex(move streams)
+            std.sync.Shared.release_atomic(move quit)
+            .None
+        }
+    }
+}
+
+priv fn end_server(move a: ServerArgs) needs { std.sys.Net } {
+    let ServerArgs { listener, link, streams, quit } = move a
+    std.sys.Net.close_quiet(move listener)
+    link.release()
+    std.sync.Shared.release_mutex(move streams)
+    std.sync.Shared.release_atomic(move quit)
+}
+
+/// Opens a video for reading and returns its address.
+pub fn publish(
+    streams: std.sync.Shared<std.sync.Mutex<Vec<Stream>>>, port: u16,
+    session_gen: u64, handle: u32, size: u64, mime: str,
+) -> Option<str> needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(16u64)? } catch { _ => return .None }
+    let token = ""
+    for i in 0..raw.len() { token = "${token}${HEX[(raw[i] >> 4u8).to_u64()]}${HEX[(raw[i] & 15u8).to_u64()]}" }
+    streams.with_mutex { mut list => list.push(Stream { token: token.clone(), session_gen, handle, size, mime: mime.clone() }) }
+    .Some("http://127.0.0.1:${port}/${token}")
+}
+
+priv const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+/// Ends reads that are still running for `url` as well.
+pub fn withdraw(streams: std.sync.Shared<std.sync.Mutex<Vec<Stream>>>, url: str) {
+    streams.with_mutex { mut list =>
+        let i = 0u64
+        while i < list.len() { if url.ends_with(list[i].token) { let _ = list.try_remove(i) } else { i += 1u64 } }
+    }
+}
+
+pub fn StreamServer.stop(move s: StreamServer) {
+    let StreamServer { streams, quit, thread, .. } = move s
+    quit.with { q => q.store(true, .Relaxed) }
+    streams.with_mutex { mut list => list.clear() }
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move streams)
+    std.sync.Shared.release_atomic(move quit)
+}
+
+// Connections
+
+linear struct ConnArgs {
+    socket: std.os.Fd
+    link: PhoneLink
+    streams: std.sync.Shared<std.sync.Mutex<Vec<Stream>>>
+    quit: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn end_conn(move a: ConnArgs) needs { std.sys.Net } {
+    let ConnArgs { socket, link, streams, quit } = move a
+    std.sys.Net.close_quiet(move socket)
+    link.release()
+    std.sync.Shared.release_mutex(move streams)
+    std.sync.Shared.release_atomic(move quit)
+}
+
+/// The player opens a few connections at once, for the picture and for an index at the end of the
+/// file, so each gets its own thread.
+priv fn serve(move a: ServerArgs) needs { std.sys.Net, std.sys.Threads, std.sys.Clock } {
+    let threads: Vec<std.sys.Thread<()>> = []
+    while !is_flag(a.quit) {
+        let taken: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(a.listener)?) } catch { _ => .None }
+        let .Some(socket) = move taken else {
+            // Nobody can connect to anything while no video is open.
+            let idle = a.streams.with_mutex { list => list.is_empty() }
+            std.sys.Clock.sleep(std.time.millis(if idle { 40 } else { 3 }))
+            continue
+        }
+        let args = ConnArgs { socket: move socket, link: a.link.share(), streams: a.streams.share(), quit: a.quit.share() }
+        let started = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("blood-drain-video") }) { move c => answer(move c) }
+        match move started {
+            .Ok(t) => threads.push(move t)
+            .Err(e) => end_conn(move e.arg)
+        }
+        let open: Vec<std.sys.Thread<()>> = []
+        for t in move threads { if std.sys.Thread.is_finished(t) { std.sys.Thread.join(move t) } else { open.push(move t) } }
+        threads = move open
+    }
+    for t in move threads { std.sys.Thread.join(move t) }
+    end_server(move a)
+}
+
+/// First bytes the player needs quickly, then larger parts that keep the cable busy.
+priv const FIRST_PART: u64 = 262144u64
+priv const LARGEST_PART: u64 = 2097152u64
+
+priv fn answer(move c: ConnArgs) needs { std.sys.Net, std.sys.Clock } {
+    defer end_conn(move c)
+    let _ = try { std.sys.Net.set_nonblocking(c.socket, true)? } catch { _ => return }
+    let .Some(head) = read_head(c) else { return }
+    let .Some(req) = parse_request(head) else { return }
+    let found: Option<Stream> = c.streams.with_mutex { list =>
+        let hit: Option<Stream> = .None
+        for i in 0..list.len() { if list[i].token == req.token { hit = .Some(list[i].clone()) } }
+        hit
+    }
+    let .Some(stream) = found else {
+        let _ = send_all(c, "", b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+    }
+    let .Some((from, to)) = resolve_range(req.range, stream.size) else {
+        let _ = send_all(c, "", std.bytes.of_str("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */${stream.size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").view_of())
+        return
+    }
+    let status = if req.range is .Some(_) { "206 Partial Content\r\nContent-Range: bytes ${from}-${to}/${stream.size}" } else { "200 OK" }
+    let reply = "HTTP/1.1 ${status}\r\nContent-Type: ${stream.mime}\r\nAccept-Ranges: bytes\r\nContent-Length: ${to - from + 1u64}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    if !send_all(c, stream.token, std.bytes.of_str(reply).view_of()) || req.head_only { return }
+    let at = from
+    let part = FIRST_PART
+    while at <= to {
+        let want = std.num.min<u64>(part, to - at + 1u64)
+        let .Some(bytes) = c.link.read(stream.session_gen, stream.handle, at, want.to_u32()) else { return }
+        if bytes.is_empty() || !send_all(c, stream.token, bytes.view_of()) { return }
+        at += bytes.len()
+        part = std.num.min<u64>(part * 2u64, LARGEST_PART)
+    }
+}
+
+/// Everything up to the blank line, or nothing after two seconds.
+priv fn read_head(c: ConnArgs) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2000000000u64
+    while std.sys.Clock.now() < deadline && !is_flag(c.quit) && got.len() < 16384u64 {
+        let n: Option<u64> = try { .Some(std.sys.Net.recv(c.socket, mut got)?) } catch { std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue }, _ => .None }
+        if n is .None || n == .Some(0u64) { return .None }
+        let text = std.bytes.to_str(got.view_of()) ?? ""
+        if text.contains("\r\n\r\n") { return .Some(text) }
+    }
+    .None
+}
+
+/// Sends all of `bytes`. A paused player stops reading, so this waits, until the video is closed.
+priv fn send_all(c: ConnArgs, token: str, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    out.push_bytes(bytes)
+    let sent = 0u64
+    while sent < out.len() {
+        let n: Option<u64> = try { .Some(std.sys.Net.send_from(c.socket, out, sent)?) } catch { std.sys.IoError { kind: .WouldBlock, .. } => .Some(0u64), _ => .None }
+        let .Some(step) = n else { return false }
+        sent += step
+        if step > 0u64 { continue }
+        if is_flag(c.quit) || (!token.is_empty() && !is_open(c, token)) { return false }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    true
+}
+
+priv fn is_open(c: ConnArgs, token: str) -> bool {
+    c.streams.with_mutex { list =>
+        for i in 0..list.len() { if list[i].token == token { return true } }
+        false
+    }
+}
+
+@derive(Eq, Show)
+pub struct StreamRequest {
+    pub token: str
+    pub head_only: bool
+    /// First and last byte. Without a first one, `last` counts from the end.
+    pub range: Option<(Option<u64>, Option<u64>)>
+}
+
+pub fn parse_request(head: str) -> Option<StreamRequest> {
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .None }
+    let words = lines[0].split(" ")
+    if words.len() < 3u64 || (words[0] != "GET" && words[0] != "HEAD") || !words[1].starts_with("/") { return .None }
+    let token = words[1].replace("/", "")
+    let range: Option<(Option<u64>, Option<u64>)> = .None
+    for i in 1u64..lines.len() {
+        let low = std.text.ascii_lower_str(lines[i])
+        if !low.starts_with("range:") { continue }
+        let spec = low.replace("range:", "").trim().clone()
+        // Several ranges in one request are optional to support, and players do not ask for them.
+        if !spec.starts_with("bytes=") || spec.contains(",") { continue }
+        let ends = spec.replace("bytes=", "").split("-")
+        if ends.len() == 2u64 { range = .Some((number(ends[0]), number(ends[1]))) }
+    }
+    .Some(StreamRequest { token, head_only: words[0] == "HEAD", range })
+}
+
+priv fn number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 18u64 { return .None }
+    let n = 0u64
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .None }
+        n = n * 10u64 + (text.byte(i) - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// First and last byte to send, or `.None` when the file has none of what is asked for.
+pub fn resolve_range(range: Option<(Option<u64>, Option<u64>)>, size: u64) -> Option<(u64, u64)> {
+    if size == 0u64 { return .None }
+    let .Some((first, last)) = range else { return .Some((0u64, size - 1u64)) }
+    match first {
+        .Some(from) => {
+            let to = std.num.min<u64>(last ?? (size - 1u64), size - 1u64)
+            if from > to { .None } else { .Some((from, to)) }
+        }
+        .None => match last {
+            .Some(n) => if n == 0u64 { .None } else { .Some((size - std.num.min<u64>(n, size), size - 1u64)) }
+            .None => .None
+        }
+    }
+}

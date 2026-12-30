@@ -8,13 +8,15 @@ pub fn content_scroll_id(s: AppState) -> ui.Id { panel_id().child("body").child(
 
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let p = palette(s.dark)
-    let connected = s.conn is .Connected { .. }
+    // The opening screen stays until there is something to show.
+    let connected = s.conn is .Connected { .. } && !s.opening
     // With real window glass behind it, the backdrop only tints what shows through.
     let root = v.style(ui.Style { bg: .Some(if s.glass && connected { p.base.with_alpha(if p.dark { 0.66 } else { 0.92 }) } else { p.base }) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         shortcuts(s, mut v)
         if connected {
-            v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let arrive = v.style(ui.Style { fade_enter: true, transition: .Curve(motion.SWIFT.enter) })
+            v.row("shell", ui.Box { w: .Fill, h: .Fill, style: arrive }) { mut v =>
                 draw_sidebar(s, p, mut v)
                 let inset = ui.Insets { top: PANEL_INSET, right: PANEL_INSET, bottom: PANEL_INSET }
                 v.col("workspace", ui.Box { w: .Fill, h: .Fill, pad: inset }) { mut v =>
@@ -24,6 +26,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         } else {
             draw_welcome(s, p, mut v)
         }
+        draw_preview(s, p, mut v)
         draw_menu(s, p, mut v)
         draw_sheets(s, p, mut v)
         draw_palette(s, p, mut v)
@@ -46,13 +49,14 @@ priv fn shortcuts(s: AppState, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .OpenNewFolderModal)
     v.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, .ToggleTheme)
     v.key(.Escape, plain, .ClearSelection)
-    if !(s.conn is .Connected { .. }) { return }
+    if !(s.conn is .Connected { .. }) || s.opening { return }
     let sections = library()
     let digits: [u32; 7] = ['1', '2', '3', '4', '5', '6', '7']
     for i in 0..7u64 { v.key(.Char { ch: digits[i] }, cmd, .SelectNav { section: sections[i] }) }
     v.key(.Backspace, cmd, .OpenDeleteSelected)
     v.key(.Up, cmd, .GoParent)
-    v.key(.Space, plain, .ToggleInspector)
+    v.key(.Space, plain, .TogglePreview)
+    v.key(.Char { ch: 'i' }, cmd, .ToggleInspector)
     v.key(.Enter, plain, .Primary)
     let steps: [(ui.KeyIn, Step); 4] = [(.Left, .Left), (.Right, .Right), (.Up, .Up), (.Down, .Down)]
     for i in 0..4u64 {
@@ -72,7 +76,7 @@ priv fn draw_sidebar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 let sections = library()
                 for i in 0..7u64 {
                     let n = s.counts[i]
-                    nav_row(mut v, "nav_${i}", sections[i].icon(), sections[i].title(), if n > 0u64 { "${n}" } else { "" },
+                    nav_row(mut v, "nav_${i}", sections[i].icon(), sections[i].title(), if n > 0u64 { grouped(n) } else { "" },
                         s.nav == sections[i], i == 0u64 && n > 0u64, s.glass, p, .SelectNav { section: sections[i] })
                 }
                 nav_heading(mut v, "phone", "On the phone", p)
@@ -113,11 +117,11 @@ priv fn nav_row(
         pressed_bg: .Some(p.side(glass, 0.14))
         radius: 8.0
         corners: .Squircle
-        pad: ui.Insets { left: 9.0, right: 10.0 }
+        pad: ui.Insets { left: 7.0, right: 10.0 }
     })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 9.0, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
         v.on_click(move msg)
-        symbol(mut v, "icon", icon, 13.5, if active { p.text } else { p.text2 })
+        icon_mark(mut v, "icon", icon, 20.0, if active { p.text } else { p.text2 })
         let label = ink(mut v, 13.0, if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if active { p.text } else { p.text2 })
         v.text_box("label", title, .Fill, .Fixed { pt: 17.0 }, label)
         if !count.is_empty() {
@@ -208,7 +212,7 @@ priv fn draw_header(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         }
         if !s.items.is_empty() {
             let count = v.style(ui.Style { font: figures(13.0, ui.FACE_REGULAR), color: .Some(p.text3), pad: ui.Insets { left: 6.0, top: 1.0 } })
-            v.text("count", "${s.items.len()}", count)
+            v.text("count", grouped(s.items.len()), count)
         }
         if s.loading {
             v.row("busy", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 8.0 } }) { mut v => ui.kit.spinner(mut v, "spin", 12.0, p.text3) }
@@ -249,7 +253,7 @@ priv fn draw_search(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let fill = p.tint(p.panel, if p.dark { 0.055 } else { 0.05 })
     let box = v.style(ui.Style { bg: .Some(fill), radius: 8.0, corners: .Squircle, pad: ui.Insets { left: 9.0, right: 6.0 } })
     v.row("search", ui.Box { w: .Fixed { pt: 208.0 }, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, style: box }) { mut v =>
-        symbol(mut v, "icon", "magnifyingglass", 12.0, p.text3)
+        icon_mark(mut v, "icon", "magnifyingglass", 0.0, p.text3)
         let text = v.style(ui.Style {
             bg: .Some(fill)
             border: .Some(ui.Color.clear())
@@ -277,13 +281,13 @@ priv fn menu_item(mut v: ui.View<Msg>, key: str, icon: str, label: str, hint: st
     let fg = if danger { p.danger } else { p.text }
     let st = v.style(ui.Style {
         bg: .Some(p.raised), hover_bg: .Some(p.tint(p.raised, 0.09)), pressed_bg: .Some(p.tint(p.raised, 0.14))
-        radius: 6.0, corners: .Squircle, pad: ui.Insets { left: 8.0, right: 9.0 }
+        radius: 6.0, corners: .Squircle, pad: ui.Insets { left: 6.0, right: 9.0 }
     })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0, style: st }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
         // Rows without an icon keep its place, so labels line up under a checkmark.
-        symbol(mut v, "icon", if icon.is_empty() { "checkmark" } else { icon }, 12.5, if icon.is_empty() { ui.Color.clear() } else if danger { p.danger } else { p.text2 })
+        icon_mark(mut v, "icon", if icon.is_empty() { "checkmark" } else { icon }, 20.0, if icon.is_empty() { ui.Color.clear() } else if danger { p.danger } else { p.text2 })
         let text = ink(mut v, 13.0, ui.FACE_REGULAR, fg)
         v.text_box("label", label, .Fill, .Fixed { pt: 17.0 }, text)
         if !hint.is_empty() {
@@ -344,7 +348,7 @@ priv fn draw_menu(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         menu_item(mut v, "refresh", "arrow.clockwise", "Refresh files", "⌘R", false, p, .Refresh)
                         menu_item(mut v, "send", "arrow.up", "Send files to phone…", "⌘U", false, p, .SendFilesToPhone)
                         if s.conn is .Connected { is_demo: true, .. } {
-                            menu_item(mut v, "lab", "bolt.horizontal", "Simulate USB faults…", "", false, p, .OpenFaultLab)
+                            menu_item(mut v, "lab", "bolt", "Simulate USB faults…", "", false, p, .OpenFaultLab)
                         }
                         menu_rule(mut v, "rule", p)
                         menu_item(mut v, "theme", if p.dark { "sun.max" } else { "moon" }, if p.dark { "Light appearance" } else { "Dark appearance" }, "⇧⌘L", false, p, .ToggleTheme)
@@ -370,7 +374,10 @@ priv fn file_menu(s: AppState, handle: u32, p: Palette, mut v: ui.View<Msg>) {
         if !s.progress.active {
             menu_item(mut v, "copy", "arrow.down", if many { "Copy ${s.selected.len()} to Mac" } else { "Copy to Mac" }, "⏎", false, p, .CopySelectedToMac)
         }
-        if !many { menu_item(mut v, "info", "info.circle", "Show details", "Space", false, p, .OpenItem { handle }) }
+        if !many {
+            menu_item(mut v, "look", "eye", "Preview", "Space", false, p, .OpenPreview { handle })
+            menu_item(mut v, "info", "info.circle", if s.inspector_open { "Hide details" } else { "Show details" }, "⌘I", false, p, .ToggleInspector)
+        }
     }
     if !many { menu_item(mut v, "rename", "pencil", "Rename…", "", false, p, .OpenRenameModal { handle }) }
     menu_rule(mut v, "rule", p)

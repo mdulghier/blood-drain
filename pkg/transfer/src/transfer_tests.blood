@@ -62,6 +62,7 @@ test "gold-standard Drain resilience: disconnect mid-transfer, reconnect, comple
                 .Some(journal_path.clone()),
                 cancel,
                 prog,
+                |mut _s| {},
             )
 
             assert r1.disconnected
@@ -99,6 +100,7 @@ test "gold-standard Drain resilience: disconnect mid-transfer, reconnect, comple
                 .Some(journal_path.clone()),
                 cancel,
                 prog,
+                |mut _s| {},
             )
 
             assert !r2.disconnected
@@ -276,6 +278,7 @@ test "incremental backup mirrors folders, skips unchanged on second run, and syn
             .Some(jpath.clone()),
             cancel,
             progress,
+            |mut _s| {},
         )
         assert rec1.copied_count == plan1.new_files
         assert rec1.failed_count == 0u64
@@ -324,10 +327,25 @@ test "incremental backup mirrors folders, skips unchanged on second run, and syn
             .Some(jpath.clone()),
             cancel,
             progress,
+            |mut _s| {},
         )
         assert rec3.copied_count == 2u64
         assert rec3.skipped_count == rec1.copied_count - 2u64
         assert std.sys.Fs.exists("${backup_root}/Documents/FieldNotes_2026.txt")?
         sess.close()
     }
+}
+
+test "a copied file is known again although Android renumbers its folders" {
+    let photo = mtp.ObjectInfo { handle: 7u32, storage_id: 1u32, parent: 12u32, filename: "PXL_1.jpg", size: 500u64, modified_date: "20260816T091823" }
+    let j = Journal.empty()
+    // Written before folders were left out of the key.
+    j.record(JournalEntry { device_serial: "A", source_key: "1:12:PXL_1.jpg:500:20260816T091823", filename: "PXL_1.jpg", size: 500u64, modified: "20260816T091823", dest_path: "/tmp/PXL_1.jpg", digest_hex: "" })
+    let later = photo.clone()
+    later.handle = 90u32
+    later.parent = 31u32
+    assert j.is_imported("A", later) && object_source_key(later) == object_source_key(photo)
+    assert !j.is_imported("B", later)
+    later.size = 501u64
+    assert !j.is_imported("A", later)
 }

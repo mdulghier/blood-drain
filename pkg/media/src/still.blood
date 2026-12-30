@@ -1,0 +1,79 @@
+/// Photos at full quality: every format macOS can read, turned upright.
+namespace media
+
+pub struct Still {
+    pub w: u64
+    pub h: u64
+    /// RGBA8, sRGB.
+    pub rgba: Vec<u8>
+    /// Size of the original, upright. 0 when the file does not say.
+    pub full_w: u32 = 0u32
+    pub full_h: u32 = 0u32
+}
+
+/// Decodes a photo so that its longer side has at most `longest` pixels. `.None` when it is no image.
+pub fn decode_still(file: [u8], longest: u32) -> Option<Still> needs { Native } {
+    if file.is_empty() || longest == 0u32 { return .None }
+    let pool = Native.pool_push()
+    defer Native.pool_pop(pool)
+    decode_in_pool(file, longest)
+}
+
+priv fn decode_in_pool(file: [u8], longest: u32) -> Option<Still> needs { Native } {
+    let .Some(data) = Native.data_create(0u64, file) else { return .None }
+    defer Native.release(data)
+    let .Some(source) = Native.source_create(data, 0u64) else { return .None }
+    defer Native.release(source)
+
+    let options = Native.dictionary(Native.dictionary_class())
+    put(options, c"kCGImageSourceCreateThumbnailFromImageAlways", 1i32)
+    put(options, c"kCGImageSourceCreateThumbnailWithTransform", 1i32)
+    put(options, c"kCGImageSourceShouldCacheImmediately", 1i32)
+    put(options, c"kCGImageSourceThumbnailMaxPixelSize", longest.to_i32())
+    let .Some(image) = Native.thumbnail_create(source, 0u64, options) else { return .None }
+    defer Native.release(image)
+
+    let .Some(still) = pixels(image) else { return .None }
+    let (full_w, full_h) = full_size(source)
+    still.full_w = full_w
+    still.full_h = full_h
+    .Some(move still)
+}
+
+/// Size of the original as it is meant to be seen, or zeros.
+priv fn full_size(source: Ref) -> (u32, u32) needs { Native } {
+    let .Some(props) = Native.properties_copy(source, 0u64, 0u64) else { return (0u32, 0u32) }
+    let (w, h, turn) = (number_for(props, c"PixelWidth"), number_for(props, c"PixelHeight"), number_for(props, c"Orientation"))
+    Native.release(props)
+    if w <= 0i32 || h <= 0i32 { return (0u32, 0u32) }
+    // Orientations from 5 on lie on their side.
+    if turn >= 5i32 { (h.to_u32(), w.to_u32()) } else { (w.to_u32(), h.to_u32()) }
+}
+
+priv fn put(dict: Ref, key: std.ffi.CStr, value: i32) needs { Native } {
+    let name = Native.string(Native.string_class(), key)
+    let number = Native.number(Native.number_class(), value)
+    Native.set_object(dict, number, name)
+}
+
+priv fn number_for(dict: Ref, key: std.ffi.CStr) -> i32 needs { Native } {
+    let name = Native.string(Native.string_class(), key)
+    let .Some(number) = Native.object_for(dict, name) else { return 0i32 }
+    Native.int_value(number)
+}
+
+/// Draws `image` into sRGB memory the window can upload.
+priv fn pixels(image: Ref) -> Option<Still> needs { Native } {
+    let w = Native.image_width(image)
+    let h = Native.image_height(image)
+    if w == 0u64 || h == 0u64 || w > 8192u64 || h > 8192u64 { return .None }
+    let name = Native.string(Native.string_class(), c"kCGColorSpaceSRGB")
+    let .Some(space) = Native.color_space_create(name) else { return .None }
+    defer Native.release(space)
+    let rgba: Vec<u8> = Vec.filled<u8>(w * h * 4u64, 0u8)
+    // kCGImageAlphaPremultipliedLast: red first, alpha last.
+    let .Some(ctx) = Native.bitmap_create(mut rgba.slice_mut(0u64, w * h * 4u64), w, h, 8u64, w * 4u64, space, 1u32) else { return .None }
+    Native.draw_image(ctx, Frame { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }, image)
+    Native.release(ctx)
+    .Some(Still { w, h, rgba: move rgba })
+}

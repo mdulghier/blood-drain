@@ -1,0 +1,236 @@
+/// One photo or video, as large as the window allows. The arrow keys step through the files as they
+/// are listed, with a strip of their neighbours along the bottom.
+namespace blood_drain
+
+priv const HEAD_H: f32 = 52.0
+priv const SIDE_W: f32 = 60.0
+priv const STRIP_H: f32 = 72.0
+priv const PLAYER_H: f32 = 46.0
+priv const STRIP_TILE: f32 = 44.0
+
+/// Where the picture may go, in window points.
+pub fn preview_stage(s: AppState, video: bool) -> ui.Rect {
+    let h = s.win_h - HEAD_H - STRIP_H - 14.0 - (if video { PLAYER_H } else { 0.0 })
+    ui.Rect.new(SIDE_W, HEAD_H + 4.0, std.num.max<f32>(s.win_w - SIDE_W * 2.0, 80.0), std.num.max<f32>(h, 80.0))
+}
+
+/// The picture fitted into the stage, on whole points so that no pixel is blended with its neighbour.
+pub fn preview_picture(s: AppState, it: CatalogItem) -> ui.Rect {
+    let stage = preview_stage(s, it.info.is_video())
+    let shape = item_shape(it, s.shapes)
+    let widest = stage.w
+    if shown_still(s, it.info.handle) is .Some(still) && !still.image.is_none() {
+        shape = still.shape
+        // Enlarging a small image more than twice shows nothing but pixels.
+        if still.full_w > 0u32 { widest = still.full_w.to_f32() * 2.0 / s.pixels }
+    }
+    let w = std.f32.floor(std.num.max<f32>(std.num.min<f32>(std.num.min<f32>(stage.w, widest), stage.h * shape), 1.0))
+    let h = std.f32.floor(std.num.max<f32>(std.num.min<f32>(w / shape, stage.h), 1.0))
+    ui.Rect.new(std.f32.floor(stage.x + (stage.w - w) * 0.5), std.f32.floor(stage.y + (stage.h - h) * 0.5), w, h)
+}
+
+/// Pixels the longer side of a photo has on screen.
+pub fn still_pixels(s: AppState, it: CatalogItem) -> u32 {
+    let box = preview_picture(s, it)
+    std.num.clamp<f32>(std.f32.ceil(std.num.max<f32>(box.w, box.h) * s.pixels), 256.0, 6000.0).to_u32()
+}
+
+priv fn draw_preview(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(handle) = s.preview else { return }
+    let .Some(it) = s.find_item(handle) else { return }
+    let video = it.info.is_video()
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.base), fade_enter: true, fade_exit: true, transition: .Curve(motion.SWIFT.enter) })
+    v.stack("preview", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.describe_dialog()
+        let plain = ui.Mods {}
+        v.key(.Space, plain, .ClosePreview)
+        v.key(.Escape, plain, .ClearSelection)
+        v.key(.Enter, plain, .Primary)
+        v.key(.Left, plain, .MoveCursor { step: .Left, extend: false })
+        v.key(.Right, plain, .MoveCursor { step: .Right, extend: false })
+        v.key(.Up, plain, .MoveCursor { step: .Up, extend: false })
+        v.key(.Down, plain, .MoveCursor { step: .Down, extend: false })
+        if video {
+            v.key(.Char { ch: 'k' }, plain, .TogglePlay)
+            v.key(.Char { ch: 'm' }, plain, .ToggleMute)
+        }
+        draw_picture(s, it, p, mut v)
+        v.col("frame", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            preview_head(s, it, p, mut v)
+            v.row("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(15.0, 0.0) }) { mut v =>
+                let ix = s.index_of(.Some(handle)) ?? 0u64
+                if ix > 0u64 { icon_button(mut v, "back", "Previous", "chevron.left", false, p, p.base, .MoveCursor { step: .Left, extend: false }) }
+                v.space()
+                if ix + 1u64 < s.items.len() { icon_button(mut v, "next", "Next", "chevron.right", false, p, p.base, .MoveCursor { step: .Right, extend: false }) }
+            }
+            if video { draw_transport(s, it, p, mut v) }
+            draw_strip(s, handle, p, mut v)
+        }
+    }
+}
+
+priv fn draw_picture(s: AppState, it: CatalogItem, p: Palette, mut v: ui.View<Msg>) {
+    let box = preview_picture(s, it)
+    let handle = it.info.handle
+    let still: Option<ShownStill> = shown_still(s, handle)
+    v.row("picture_at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: box.x, top: box.y } }) { mut v =>
+        let well = v.style(ui.Style { radius: 6.0, clip_children: true })
+        v.stack_ix(handle.to_u64(), ui.Box { w: .Fixed { pt: box.w }, h: .Fixed { pt: box.h }, style: well }) { mut v =>
+            let size = ui.Size { w: box.w, h: box.h }
+            let sharp = still is .Some(ready) && !ready.image.is_none()
+            // The player draws above all of this.
+            if s.video.handle == handle && s.video.showing { return }
+            if s.thumb_ids.lookup(handle) is .Some(id) && !id.is_none() {
+                v.image("thumb", size, id)
+            } else if !sharp && (it.info.is_image() || it.info.is_video()) && !s.no_thumb.contains(handle) {
+                breathing(mut v, "wait", box.w, box.h, p, p.base)
+            } else if !sharp {
+                no_picture(it, box.w, p, mut v)
+            }
+            if still is .Some(ready) && !ready.image.is_none() {
+                let soft = v.style(ui.Style { fade_enter: true, transition: .Curve(motion.SNAP.enter) })
+                v.image_styled("full", size, ready.image, soft)
+            }
+        }
+        v.describe_image(it.info.filename)
+    }
+}
+
+/// A file nobody can draw: what it is instead of what it shows.
+priv fn no_picture(it: CatalogItem, w: f32, p: Palette, mut v: ui.View<Msg>) {
+    v.col("card", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        let (icon, tint) = symbol_for_object(it.info, p)
+        symbol(mut v, "icon", icon, 45.0, tint)
+        let kind = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(p.text2) })
+        if w > 160.0 { v.text("kind", if it.info.is_folder() { "Folder" } else { ptp.format_label(it.info.format) }, kind) }
+    }
+}
+
+/// "Today, 09:14 · 4080 × 3072 · 5.2 MB · Camera"
+pub fn preview_facts(s: AppState, it: CatalogItem) -> str {
+    let facts: Vec<str> = [friendly_date(item_stamp(it), s.today)]
+    if shown_still(s, it.info.handle) is .Some(still) && still.full_w > 0u32 { facts.push("${still.full_w} × ${still.full_h}") }
+    if !it.info.is_folder() && !it.info.size_unknown { facts.push(transfer.format_bytes(it.info.size)) }
+    facts.push(it.folder_label.clone())
+    let line = ""
+    for i in 0..facts.len() { line = if i == 0u64 { facts[0].clone() } else { "${line} · ${facts[i]}" } }
+    line
+}
+
+priv fn preview_head(s: AppState, it: CatalogItem, p: Palette, mut v: ui.View<Msg>) {
+    // Clear of the window's own three buttons.
+    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: HEAD_H }, align: .Center, gap: 8.0, pad: ui.Insets { left: 88.0, right: 12.0 } }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            filename_line(mut v, "name", it.info.filename, std.num.max<f32>(s.win_w - 88.0 - 250.0, 80.0), ui.Font.sized(13.0, ui.FACE_MEDIUM), p.text)
+            let small = v.style(ui.Style { font: figures(12.0, ui.FACE_REGULAR), color: .Some(p.text2) })
+            v.text_box("facts", preview_facts(s, it), .Fill, .Fixed { pt: 16.0 }, small)
+        }
+        if s.progress.active {
+            let note = v.style(ui.Style { font: figures(12.0, ui.FACE_REGULAR), color: .Some(p.text2) })
+            v.text("busy", "Copying ${std.num.min<u64>(s.progress.file_index + 1u64, s.progress.total_files)} of ${s.progress.total_files}", note)
+        } else if it.imported {
+            symbol(mut v, "have", "checkmark.circle.fill", 13.0, p.ok)
+            let note = ink(mut v, 12.0, ui.FACE_REGULAR, p.text2)
+            v.text("on_mac", "On your Mac", note)
+        } else if !it.info.is_folder() {
+            push_button(mut v, "copy", "Copy to Mac", "", ["⏎"], .Flow, p, p.base, .CopySelectedToMac)
+        }
+        icon_button(mut v, "close", "Close preview", "xmark", false, p, p.base, .ClosePreview)
+    }
+}
+
+/// "1:07", or "1:02:07" for long ones.
+pub fn clock(seconds: f32) -> str {
+    let t = std.num.max<f32>(seconds, 0.0).to_u64()
+    let (h, m, sec) = (t / 3600u64, t / 60u64 % 60u64, t % 60u64)
+    if h > 0u64 { "${h}:${pad2(m)}:${pad2(sec)}" } else { "${m}:${pad2(sec)}" }
+}
+
+priv fn draw_transport(s: AppState, it: CatalogItem, p: Palette, mut v: ui.View<Msg>) {
+    let now = s.video
+    let width = std.num.min<f32>(s.win_w - SIDE_W * 2.0, 560.0)
+    v.row("transport", ui.Box { w: .Fill, h: .Fixed { pt: PLAYER_H }, align: .Center, justify: .Center }) { mut v =>
+        if now.failed || now.handle != it.info.handle {
+            let why = if s.progress.active { "Videos play again once the copy is done." }
+                else if s.conn is .Connected { is_demo: true, .. } { "The demo phone has no real videos to play." }
+                else { "This video cannot be played here. Copy it to your Mac to watch it." }
+            let note = ink(mut v, 13.0, ui.FACE_REGULAR, p.text2)
+            v.text("why", why, note)
+            return
+        }
+        v.row("controls", ui.Box { w: .Fixed { pt: width }, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            if now.showing {
+                icon_button(mut v, "play", if now.playing { "Pause" } else { "Play" }, if now.playing { "pause.fill" } else { "play.fill" }, false, p, p.base, .TogglePlay)
+            } else {
+                v.row("load", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "spin", 14.0, p.text3) }
+            }
+            let digits = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right) }, color: .Some(p.text2) })
+            let total = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(12.0, ui.FACE_REGULAR) }, color: .Some(p.text3) })
+            v.text_box("at", clock(now.at), .Fixed { pt: 44.0 }, .Fixed { pt: 16.0 }, digits)
+            let room = width - 30.0 * 2.0 - 44.0 * 2.0 - 10.0 * 4.0
+            let part = if now.scrub is .Some(to) { to } else if now.length > 0.0 { ui.clamp01(now.at / now.length) } else { 0.0 }
+            draw_playhead(part, room, now.scrub.is_some(), p, mut v)
+            v.text_box("length", if now.length > 0.0 { clock(now.length) } else { "" }, .Fixed { pt: 44.0 }, .Fixed { pt: 16.0 }, total)
+            icon_button(mut v, "sound", if now.muted { "Sound on" } else { "Sound off" }, if now.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, false, p, p.base, .ToggleMute)
+        }
+    }
+}
+
+priv fn draw_playhead(part: f32, w: f32, held: bool, p: Palette, mut v: ui.View<Msg>) {
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.stack("playhead", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 }, style: clear }) { mut v =>
+        let grow = v.hover_within(v.scope_id()) || held
+        v.canvas("track", ui.Size { w, h: 24.0 }) { mut c, _ =>
+            let line = if grow { 5.0 } else { 3.0 }
+            let x0: f32 = 3.0
+            let x1 = w - 3.0
+            let x = x0 + (x1 - x0) * part
+            c.line(ui.canvas.Pt.new(x0, 12.0), ui.canvas.Pt.new(x1, 12.0), stroke(line, p.tint(p.base, if p.dark { 0.20 } else { 0.16 })))
+            c.line(ui.canvas.Pt.new(x0, 12.0), ui.canvas.Pt.new(std.num.max<f32>(x, x0 + 0.1), 12.0), stroke(line, p.text))
+            if grow { c.line(ui.canvas.Pt.new(x, 12.0), ui.canvas.Pt.new(x + 0.1, 12.0), stroke(11.0, p.text)) }
+        }
+        v.decorative()
+    }
+    v.describe_label("Playhead")
+    v.on_drag() { ev => .Some(.Scrub { to: ev.ratio_x(), done: ev.kind is .End | .Cancel }) }
+}
+
+priv fn draw_strip(s: AppState, handle: u32, p: Palette, mut v: ui.View<Msg>) {
+    let ix = s.index_of(.Some(handle)) ?? 0u64
+    let pitch = STRIP_TILE + 4.0
+    let room = s.win_w - 24.0
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("strip", ui.Box { w: .Fill, h: .Fixed { pt: STRIP_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: clip }) { mut v =>
+        // The strip glides, the file in the preview stays in the middle.
+        let at = v.spring("strip_at", ix.to_f32(), motion.REFLOW)
+        let reach = std.num.min<u64>((room * 0.5 / pitch).to_u64() + 1u64, STRIP_REACH)
+        let from = if ix > reach { ix - reach } else { 0u64 }
+        let to = std.num.min<u64>(ix + reach + 1u64, s.items.len())
+        let left = room * 0.5 - STRIP_TILE * 0.5 + (from.to_f32() - at) * pitch
+        // Tiles that would start left of the strip are left out, so the row never needs to scroll.
+        while left < 0.0 && from < ix { from += 1u64; left += pitch }
+        v.row("tiles", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { left: std.f32.round(left) } }) { mut v =>
+            for i in from..to {
+                if left + (i - from + 1u64).to_f32() * pitch > room { break }
+                strip_tile(s, s.items[i], i == ix, p, mut v)
+            }
+        }
+    }
+}
+
+priv fn strip_tile(s: AppState, it: CatalogItem, here: bool, p: Palette, mut v: ui.View<Msg>) {
+    let handle = it.info.handle
+    let ring = v.style(ui.Style { border: .Some(if here { p.text } else { ui.Color.clear() }), border_w: if here { 2.0 } else { 0.0 }, radius: 8.0, corners: .Squircle, opacity: if here { 1.0 } else { 0.62 }, hover_bg: .Some(ui.Color.clear()) })
+    v.stack_ix(handle.to_u64(), ui.Box { w: .Fixed { pt: STRIP_TILE }, h: .Fixed { pt: STRIP_TILE }, pad: ui.Insets.all(if here { 3.0 } else { 0.0 }), style: ring }) { mut v =>
+        let size = if here { STRIP_TILE - 6.0 } else { STRIP_TILE }
+        let well = v.style(ui.Style { bg: .Some(p.well), radius: if here { 5.0 } else { 7.0 }, clip_children: true })
+        v.stack("thumb", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: well }) { mut v =>
+            if !draw_thumb(s, it, size, size, false, mut v) {
+                let (icon, tint) = symbol_for_object(it.info, p)
+                v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => icon_mark(mut v, "icon", icon, 0.0, tint) }
+            }
+        }
+    }
+    v.on_click(.OpenPreview { handle })
+    v.describe_label(it.info.filename)
+}

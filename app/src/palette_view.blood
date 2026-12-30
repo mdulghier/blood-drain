@@ -93,10 +93,10 @@ priv fn draw_palette_row(s: AppState, row: PaletteRow, ix: u64, p: Palette, mut 
             let well = v.style(ui.Style { radius: 5.0, clip_children: true })
             v.stack("thumb", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, style: well }) { mut v =>
                 shown = draw_thumb(s, it, 22.0, 22.0, false, mut v)
-                if !shown { v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => symbol(mut v, "icon", row.icon, 14.0, p.text2) } }
+                if !shown { v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => icon_mark(mut v, "icon", row.icon, 0.0, p.text2) } }
             }
         } else {
-            v.col("glyph", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => symbol(mut v, "icon", row.icon, 14.0, if on { p.text } else { p.text2 }) }
+            v.col("glyph", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => icon_mark(mut v, "icon", row.icon, 0.0, if on { p.text } else { p.text2 }) }
         }
         let title = ink(mut v, 13.5, ui.FACE_REGULAR, p.text)
         v.text("title", row.title, title)

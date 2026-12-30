@@ -22,3 +22,24 @@ test "live libusb-1.0 init, USB bus scan, and clean exit on macOS" {
         }
     }
 }
+
+test "a device counts as attached only while the bus lists that very device" {
+    provide { std.Unsafe } {
+        provide { LibUsb } {
+            let ctx = init_context()
+            assert ctx != 0u64
+            assert !is_attached(ctx, 0u64)
+            // Never a device address, so this is one that has left.
+            assert !is_attached(ctx, 1u64)
+            let list: u64 = 0u64
+            let count = LibUsb.get_device_list(ctx, mut list)
+            for i in 0..(if count > 0i64 { count.to_u64() } else { 0u64 }) {
+                let dev = retain_candidate(std.ffi.Ptr.from_raw<u64>(list).add(i).read())
+                assert is_attached(ctx, dev)
+                unref_candidate(dev)
+            }
+            if list != 0u64 { LibUsb.free_device_list(list, 1i32) }
+            exit_context(ctx)
+        }
+    }
+}

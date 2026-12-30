@@ -1,0 +1,182 @@
+/// Thumbnails: what the window wants to see, best first, and a cache on the Mac. A phone needs about
+/// a tenth of a second for each one, so none is ever fetched twice.
+namespace blood_drain
+
+/// One thumbnail the window is waiting for.
+@derive(Eq, Show)
+pub struct ThumbWant {
+    pub handle: u32
+    /// Name of its cache file. Unlike the handle it is the same on every connection.
+    pub key: str
+    pub size: u64
+    pub video: bool
+    /// Empty when the format cannot be played.
+    pub mime: str
+}
+
+/// The whole wish list, replaced each time the view moves. Whoever works on it starts over when `turn`
+/// changes, so files that were scrolled past are not waited for.
+pub struct WantList {
+    pub turn: u64 = 0u64
+    pub session_gen: u64 = 0u64
+    /// Where this phone's thumbnails are kept, or empty.
+    pub folder: str = ""
+    pub items: Vec<ThumbWant> = []
+}
+
+/// Decoded RGBA8 thumbnail on its way to a GPU texture.
+pub struct DecodedThumb {
+    pub session_gen: u64
+    pub handle: u32
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+/// FNV-1a over what identifies the file, as 16 hex digits.
+pub fn thumb_key(info: mtp.ObjectInfo) -> str {
+    fnv_hex(transfer.object_source_key(info))
+}
+
+priv fn fnv_hex(text: str) -> str {
+    let hash: u64 = 0xcbf29ce484222325u64
+    let bytes: [u8] = text
+    for i in 0..bytes.len { hash = (hash ^ bytes[i].to_u64()).wrapping_mul(0x100000001b3u64) }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 { out.push_byte(digits.byte((hash >> (60u64 - i * 4u64)) & 15u64)) }
+    std.bytes.to_str(out.view_of()) ?? "0"
+}
+
+/// Folder of one phone's thumbnails.
+pub fn thumb_folder(cache_dir: str, serial: str) -> str { std.path.join(cache_dir, fnv_hex(serial)) }
+
+pub fn cached_thumb(folder: str, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if folder.is_empty() { return .None }
+    try { .Some(std.sys.Fs.read(std.path.join(folder, "${key}.jpg"))?) } catch { _ => .None }
+}
+
+/// A cache that cannot be written is no reason to bother anyone.
+pub fn cache_thumb(folder: str, key: str, jpg: [u8]) needs { std.sys.Fs } {
+    if folder.is_empty() { return }
+    let _ = try { std.sys.Fs.write_atomic(std.path.join(folder, "${key}.jpg"), jpg)? } catch { _ => () }
+}
+
+priv const CACHE_MOST: u64 = 12000u64
+priv const CACHE_KEEP: u64 = 9000u64
+
+/// Makes the folder and, once it is large, drops the thumbnails that have been in it the longest.
+pub fn open_thumb_folder(folder: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(folder)? } catch { _ => return }
+    let files = try { std.sys.Fs.list(folder)? } catch { _ => return }
+    if files.len() <= CACHE_MOST { return }
+    let aged: Vec<(i64, str)> = []
+    for i in 0..files.len() {
+        if !files[i].name.ends_with(".jpg") { continue }
+        let path = std.path.join(folder, files[i].name)
+        let at = try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => continue }
+        aged.push((at, path))
+    }
+    aged.sort_by { a, b => a.0.cmp(b.0) }
+    let drop = aged.len() - std.num.min<u64>(aged.len(), CACHE_KEEP)
+    for i in 0..drop { let _ = try { std.sys.Fs.remove(aged[i].1)? } catch { _ => () } }
+}
+
+/// Decodes a thumbnail, no wider than a grid tile needs on a Retina display.
+pub fn decode_thumb(raw: [u8]) -> Option<(u64, u64, Vec<u8>)> {
+    let caps = image.Caps { max_pixels: 4000000u64, max_chunks: 1024u64 }
+    let img: Option<image.Image> = try { .Some(image.decode(raw, caps)?) } catch { _ => .None }
+    let .Some(full) = move img else { return .None }
+    if full.w == 0u32 || full.h == 0u32 { return .None }
+    let long = std.num.max<u32>(full.w, full.h)
+    if long > 640u32 {
+        let w = std.num.max<u32>(1u32, (full.w.to_u64() * 640u64 / long.to_u64()).to_u32())
+        let h = std.num.max<u32>(1u32, (full.h.to_u64() * 640u64 / long.to_u64()).to_u32())
+        let small: Option<image.Image> = try { .Some(image.resize(full, w, h)?) } catch { _ => .None }
+        if move small is .Some(sm) { return .Some((sm.w.to_u64(), sm.h.to_u64(), move sm.pixels)) }
+    }
+    .Some((full.w.to_u64(), full.h.to_u64(), move full.pixels))
+}
+
+// The cache is read on its own thread, so a library seen before fills in even while the phone is busy.
+
+pub linear struct ThumbReader {
+    wants: std.sync.Shared<std.sync.Mutex<WantList>>
+    poke: std.sync.Sink<bool>
+    thread: std.sys.Thread<()>
+}
+
+linear struct ThumbReaderArgs {
+    wants: std.sync.Shared<std.sync.Mutex<WantList>>
+    pokes: std.sync.Channel<bool>
+    phone_wants: std.sync.Shared<std.sync.Mutex<WantList>>
+    cmds: std.sync.Sink<WorkerCmd>
+    thumb_tx: std.sync.Sink<DecodedThumb>
+}
+
+/// Thumbnails that are not cached go to `phone_wants`, in the same order.
+pub fn spawn_thumb_reader(worker: WorkerHandle) -> Option<ThumbReader> needs { std.sys.Threads, std.sys.Fs } {
+    let wants = std.sync.Shared.new_mutex(WantList {})
+    let pokes = std.sync.Channel.new<bool>(2u64)
+    let poke = pokes.sink()
+    let args = ThumbReaderArgs {
+        wants: wants.share(), pokes: move pokes, phone_wants: worker.phone_wants.share()
+        cmds: worker.cmd_tx.share(), thumb_tx: worker.thumb_rx.sink()
+    }
+    let started = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("blood-drain-thumbs") }) { move a => read_thumbs(move a) }
+    match move started {
+        .Ok(thread) => .Some(ThumbReader { wants: move wants, poke: move poke, thread: move thread })
+        .Err(e) => {
+            end_thumb_reader(move e.arg)
+            std.sync.Shared.release_mutex(move wants)
+            std.sync.Sink.release(move poke)
+            .None
+        }
+    }
+}
+
+pub fn ThumbReader.ask(r: ThumbReader, session_gen: u64, folder: str, move items: Vec<ThumbWant>) {
+    r.wants.with_mutex { mut w => w = WantList { turn: w.turn + 1u64, session_gen, folder: folder.clone(), items: move items } }
+    let _ = r.poke.try_send(true)
+}
+
+pub fn ThumbReader.stop(move r: ThumbReader) {
+    let ThumbReader { wants, poke, thread } = move r
+    wants.with_mutex { mut w => w.turn += 1u64 }
+    std.sync.Sink.release(move poke)
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move wants)
+}
+
+priv fn end_thumb_reader(move a: ThumbReaderArgs) {
+    let ThumbReaderArgs { wants, pokes, phone_wants, cmds, thumb_tx } = move a
+    std.sync.Shared.release_mutex(move wants)
+    std.sync.Channel.release(move pokes)
+    std.sync.Shared.release_mutex(move phone_wants)
+    std.sync.Sink.release(move cmds)
+    std.sync.Sink.release(move thumb_tx)
+}
+
+priv fn read_thumbs(move a: ThumbReaderArgs) needs { std.sys.Fs } {
+    defer end_thumb_reader(move a)
+    while true {
+        let _ = try { a.pokes.recv()? } catch { _ => return }
+        let (turn, session_gen, folder, items) = a.wants.with_mutex { w => (w.turn, w.session_gen, w.folder.clone(), w.items.clone()) }
+        let missing: Vec<ThumbWant> = []
+        let stale = false
+        for i in 0..items.len() {
+            let now = a.wants.with_mutex { w => w.turn }
+            if now != turn { stale = true; break }
+            let hit: Option<(u64, u64, Vec<u8>)> = match cached_thumb(folder, items[i].key) { .Some(jpg) => decode_thumb(jpg.view_of()), .None => .None }
+            match move hit {
+                .Some((w, h, rgba)) => {
+                    if a.thumb_tx.send(DecodedThumb { session_gen, handle: items[i].handle, w, h, rgba: move rgba }) is .Err(_) { return }
+                }
+                .None => missing.push(items[i].clone())
+            }
+        }
+        if stale { continue }
+        a.phone_wants.with_mutex { mut w => w = WantList { turn, session_gen, items: move missing } }
+        let _ = a.cmds.try_send(.Poke)
+    }
+}

@@ -138,7 +138,7 @@ test "arrow keys cross rows to the closest photo and scroll it into view" {
 test "the photo grid fills its width and places every file once, at any window size" {
     let s = demo_state()
     for width in [260.0f32, 412.0, 668.0, 868.0, 1500.0, 2400.0] {
-        let flow = gallery_flow(s.items.view_of(), width, true)
+        let flow = gallery_flow(s.items.view_of(), s.shapes, width, true)
         let next = 0u64
         let y = 0.0
         for r in 0..flow.rows.len() {
@@ -180,7 +180,7 @@ test "a large roll only asks for thumbnails near the viewport and lets distant o
         s.scroll_y = y
         queue_visible_thumbs(mut s)
         for act in move std.mem.take(mut s.pending_actions) {
-            if act is .RequestThumb { handle } { keep_thumb(mut s, handle, ui.ImageId.external(ui.ExternalSlot { raw: handle })) }
+            if act is .WantThumbs { items } { for w in items { keep_thumb(mut s, w.handle, ui.ImageId.external(ui.ExternalSlot { raw: w.handle }), 0.75) } }
         }
         y += 300.0
     }
@@ -253,6 +253,304 @@ test "a phone opens on what is new, and on its photos once everything is copied"
     }
 }
 
+test "a phone that leaves the bus is looked for again, whatever the window shows" {
+    let s = demo_state()
+    let .Connected { model, manufacturer, serial, android_ver, speed_label, .. } = s.conn.clone() else { assert false; return }
+    // The demo phone is on no bus.
+    assert !needs_scan(s, false)
+    let real = ConnState.Connected { is_demo: false, model, manufacturer, serial, android_ver, speed_label }
+    let shown: [ConnState; 3] = [real, .ChargingOnly { name: "Pixel", vendor: "Google" }, .InterfaceBusy { name: "Pixel" }]
+    for conn in shown {
+        s.conn = conn.clone()
+        // Switching a phone to file transfer replaces the device that was opened.
+        assert needs_scan(s, false) && !needs_scan(s, true)
+        s.progress.active = true
+        assert !needs_scan(s, false)
+        s.progress.active = false
+    }
+    s.conn = .NoDevice
+    assert needs_scan(s, false) && needs_scan(s, true)
+}
+
+test "losing the phone closes what was about its files, but not a Drain" {
+    let s = demo_state()
+    s.modal = .DeleteConfirm { handles: [s.items[0].info.handle] }
+    s.menu = .Sort { x: 10.0, y: 10.0 }
+    apply_worker_event(mut s, .ConnChanged { state: .NoDevice })
+    assert s.modal == .None && s.menu == .None
+    s.modal = .DrainReview
+    apply_worker_event(mut s, .ConnChanged { state: .NoDevice })
+    assert s.modal == .DrainReview
+}
+
+/// Refreshes against the demo phone after `change`. Returns whether the session has to be dropped and
+/// what the window was told.
+priv fn refresh_after(change: (mut demo.Responder) -> ()) -> (bool, Vec<WorkerEvent>) needs { std.sys.Fs } {
+    let phone = std.sync.Shared.new_mutex(demo.Responder.pixel_demo())
+    defer std.sync.Shared.release_mutex(move phone)
+    let events = std.sync.Channel.new<WorkerEvent>(256u64)
+    defer std.sync.Channel.release(move events)
+    let evt_tx = events.sink()
+    defer std.sync.Sink.release(move evt_tx)
+    let cancel = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let progress = std.sync.Shared.new_mutex(transfer.ProgressSnapshot {})
+    defer std.sync.Shared.release_mutex(move progress)
+    let stop = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stop)
+    let thumbs = std.sync.Channel.new<DecodedThumb>(4u64)
+    defer std.sync.Channel.release(move thumbs)
+    let errands = Errands { reads: std.sync.Channel.new<ReadReq>(1u64), wants: std.sync.Shared.new_mutex(WantList {}), thumb_tx: thumbs.sink(), cache_dir: "", folder: "" }
+    defer errands.release()
+    let dropped = false
+    provide { demo.DemoPipe(phone.share()) } {
+        let session = try { mtp.Session.open()? } catch { _ => mtp.Session {} }
+        let storages = try { session.get_storages()? } catch { _ => [] }
+        assert storages.len() == 2u64
+        phone.with_mutex { mut r => change(mut r) }
+        let open_folder: Option<(u32, u32)> = .None
+        let journal = transfer.Journal.empty()
+        let (gone, _) = handle_session_cmd(.RefreshCatalog, 1u64, mut session, mut storages, "serial", mut open_folder, mut journal, "", cancel, stop, progress, errands, evt_tx)
+        dropped = gone
+    }
+    let told: Vec<WorkerEvent> = []
+    let _ = events.drain(mut told)
+    told.retain { ev => !(ev is .IndexProgress { .. }) }
+    (dropped, told)
+}
+
+test "Refresh tells a phone that is gone or locked from an empty one" {
+    provide { std.sys.Host } {
+        let (kept, files) = refresh_after() { mut _r => () }
+        assert !kept && files.len() == 1u64 && files[0] is .CatalogUpdated { .. }
+
+        let (dropped, silence) = refresh_after() { mut r => r.disconnected = true }
+        assert dropped && silence.is_empty()
+
+        let (closed, nothing) = refresh_after() { mut r => r.storages.clear() }
+        assert !closed && nothing.len() == 1u64
+        assert nothing[0] is .ConnChanged { state } && state == .ChargingOnly { name: "Pixel 10 Pro", vendor: "Google" }
+    }
+}
+
+test "a thumbnail keeps its own shape, whatever size the phone reports" {
+    let s = demo_state()
+    let photo = s.items[0].info.handle
+    // What Android says when it does not know, for a photo taken upright.
+    for i in 0..s.catalog.len() {
+        s.catalog[i].info.image_width = 320u32
+        s.catalog[i].info.image_height = 240u32
+    }
+    refresh_view(mut s)
+    keep_thumb(mut s, photo, ui.ImageId.external(ui.ExternalSlot { raw: photo }), 0.5625)
+    let scene = open_scene(s)
+    let decl = scene.slab.v.decl
+    assert decl.images.len() == 1u64
+    let node = decl.images[0].node.to_u64()
+    let .Fixed { pt: w } = decl.w[node] else { assert false; return }
+    let .Fixed { pt: h } = decl.h[node] else { assert false; return }
+    assert std.f32.abs(w / h - 0.5625) < 0.001
+    // It covers its tile, which is as tall as tiles get for this shape.
+    let flow = current_flow(s)
+    assert w >= flow.w[0] - 0.01 && flow.w[0] / flow.rows[1].h < 0.63
+}
+
+test "shapes learned above the screen wait, so nothing in view jumps" {
+    let s = demo_state()
+    let photo = s.items[0].clone()
+    s.catalog.clear()
+    for i in 0..400u64 {
+        let it = photo.clone()
+        it.info.handle = (5000u64 + i).to_u32()
+        it.info.image_width = 0u32
+        s.catalog.push(move it)
+    }
+    refresh_view(mut s)
+    s.scroll_y = 2000.0
+    let (seen, _) = window_items(s)
+    let before = current_flow(s)
+    keep_thumb(mut s, s.items[seen].info.handle, ui.ImageId.none(), 1.8)
+    assert current_flow(s).x == before.x && s.late_shapes.len() == 1u64
+    tell(mut s, .SetSort { sort: .NameAsc })
+    assert s.late_shapes.is_empty() && s.shapes.lookup(s.items[seen].info.handle) == .Some(1.8)
+}
+
+test "what is on screen is fetched before what is not" {
+    let s = demo_state()
+    let photo = s.items[0].clone()
+    s.catalog.clear()
+    for i in 0..600u64 {
+        let it = photo.clone()
+        it.info.handle = (5000u64 + i).to_u32()
+        s.catalog.push(move it)
+    }
+    refresh_view(mut s)
+    s.scroll_y = 3000.0
+    s.pending_actions.clear()
+    queue_visible_thumbs(mut s)
+    let .WantThumbs { items } = s.pending_actions[0].clone() else { assert false; return }
+    let flow = current_flow(s)
+    let first = s.index_of(.Some(items[0].handle)) ?? 0u64
+    let .Some((top, h)) = flow.row_span(first) else { assert false; return }
+    assert top + h > 3000.0 && top <= 3000.0
+    // The same view again is not asked for twice.
+    s.pending_actions.clear()
+    queue_visible_thumbs(mut s)
+    assert s.pending_actions.is_empty()
+}
+
+test "Space previews the file, the arrows step through, and closing stays at the last one" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    tap(mut scene, mut s, SIDEBAR_W + 60.0, 160.0)
+    let first = s.cursor
+    assert first.is_some()
+    press(mut scene, mut s, .Space, ui.Mods {})
+    assert s.preview == first
+    press(mut scene, mut s, .Right, ui.Mods {})
+    assert s.preview == s.cursor && s.preview != first && s.selected.len() == 1u64
+    let there = s.cursor
+    press(mut scene, mut s, .Space, ui.Mods {})
+    assert s.preview.is_none() && s.cursor == there && s.modal == .None
+    // Escape closes the preview before it touches the selection.
+    press(mut scene, mut s, .Space, ui.Mods {})
+    press(mut scene, mut s, .Escape, ui.Mods {})
+    assert s.preview.is_none() && s.cursor == there
+}
+
+test "Space previews right after a click in the sidebar, and after a button in the header" {
+    let s = demo_state()
+    let scene = open_scene(s)
+    tap(mut scene, mut s, 100.0, 237.0)
+    assert s.nav == .Videos
+    press(mut scene, mut s, .Space, ui.Mods {})
+    assert s.preview == .Some(s.items[0].info.handle)
+    press(mut scene, mut s, .Space, ui.Mods {})
+    assert s.preview.is_none()
+    // Show as list.
+    tap(mut scene, mut s, WIN_W - 69.0, 34.0)
+    assert s.view_mode == .List
+    press(mut scene, mut s, .Space, ui.Mods {})
+    assert s.preview.is_some()
+}
+
+test "a video plays when it is opened and stops when the preview moves on" {
+    let s = demo_state()
+    let video = 0u32
+    for i in 0..s.items.len() { if s.items[i].info.is_video() { video = s.items[i].info.handle } }
+    s.pending_actions.clear()
+    tell(mut s, .OpenPreview { handle: video })
+    let played = false
+    for i in 0..s.pending_actions.len() { if s.pending_actions[i] is .PlayVideo { handle, .. } && handle == video { played = true } }
+    assert played && s.video.handle == video
+    s.video.length = 10.0
+    tell(mut s, .Scrub { to: 0.5, done: false })
+    assert s.video.at == 5.0 && s.video.scrub == .Some(0.5)
+    s.pending_actions.clear()
+    tell(mut s, .MoveCursor { step: .Left, extend: false })
+    assert s.video.handle == 0u32 && s.pending_actions[0] == .StopVideo
+    // The phone is busy during a copy, so a video would only stutter.
+    s.progress.active = true
+    tell(mut s, .OpenPreview { handle: video })
+    assert s.video.failed
+}
+
+test "copied files are marked without reading the phone again" {
+    let s = demo_state()
+    let new = s.drain_plan.total_new()
+    let it = s.drain_plan.items[0].clone()
+    s.session_gen = 1u64
+    apply_worker_event(mut s, .TransferFinished { receipt: transfer.TransferReceipt { session_gen: 1u64, copied_count: 1u64, verified: [transfer.VerifiedOrigin { handle: it.handle, filename: it.filename.clone(), size: it.size, dest_path: "/tmp/x", digest_hex: "" }] } })
+    assert s.drain_plan.total_new() == new - 1u64
+    let gone = s.catalog[0].info.handle
+    let count = s.catalog.len()
+    apply_worker_event(mut s, .Removed { session_gen: 1u64, handles: [gone] })
+    assert s.catalog.len() == count - 1u64 && s.find_item(gone).is_none()
+}
+
+test "the library holds every file of a folder, but nothing Android hides" {
+    let phone = std.sync.Shared.new_mutex(demo.Responder.pixel_demo())
+    defer std.sync.Shared.release_mutex(move phone)
+    let never = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move never)
+    for batch in [true, false] {
+        let before = 0u64
+        phone.with_mutex { mut r =>
+            r.reconnect()
+            r.faults.disable_prop_list = !batch
+            if !batch { return }
+            let camera = 0u32
+            let pictures = 0u32
+            for i in 0..r.objects.len() {
+                if r.objects[i].info.filename == "Camera" { camera = r.objects[i].info.handle }
+                if r.objects[i].info.filename == "Pictures" { pictures = r.objects[i].info.handle }
+            }
+            let sid = r.storages[0].storage_id
+            let hidden = r.add_folder(sid, pictures, ".thumbnails", "20260101T000000")
+            for i in 0..200u64 {
+                r.add_doc(sid, camera, "IMG_${i}.jpg", 0x3801u16, "20260101T000000", "x")
+                r.add_doc(sid, hidden, "1000${i}.jpg", 0x3801u16, "20260101T000000", "x")
+            }
+        }
+        provide { demo.DemoPipe(phone.share()) } {
+            let session = mtp.Session.open()?
+            let storages = session.get_storages()?
+            let last = (0u64, 0u64)
+            let (files, _) = index_device_catalog(mut session, storages.view_of(), "x", transfer.Journal.empty(), never) { done, total =>
+                assert done >= last.0 && done <= total
+                last = (done, total)
+            }
+            assert last.0 == last.1 && last.1 > 200u64
+            let added = 0u64
+            for i in 0..files.len() {
+                if files[i].info.filename.starts_with("IMG_") { added += 1u64 }
+                assert !files[i].info.filename.starts_with("1000") && !files[i].info.modified_date.is_empty()
+            }
+            assert added == 200u64
+        }
+    }
+}
+
+test "a player gets the bytes it asks for" {
+    let head = "GET /abc123 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\n\r\n"
+    let .Some(req) = parse_request(head) else { assert false; return }
+    assert req.token == "abc123" && !req.head_only
+    assert resolve_range(req.range, 1000u64) == .Some((0u64, 1u64))
+    let from: Option<(Option<u64>, Option<u64>)> = .Some((.Some(900u64), .None))
+    assert resolve_range(from, 1000u64) == .Some((900u64, 999u64))
+    let tail: Option<(Option<u64>, Option<u64>)> = .Some((.None, .Some(10u64)))
+    assert resolve_range(tail, 1000u64) == .Some((990u64, 999u64))
+    let past: Option<(Option<u64>, Option<u64>)> = .Some((.Some(1000u64), .None))
+    assert resolve_range(past, 1000u64).is_none()
+    assert resolve_range(.None, 5u64) == .Some((0u64, 4u64)) && resolve_range(.None, 0u64).is_none()
+    assert parse_request("POST /abc HTTP/1.1\r\n\r\n").is_none() && parse_request("").is_none()
+    assert video_mime("a.MP4") == "video/mp4" && video_mime("a.mkv").is_empty()
+}
+
+priv fn icon_name(decl: ui.engine.Decl, node: u64) -> str {
+    let at = decl.text_at[node].to_u64()
+    let len = decl.text_len[node].to_u64()
+    std.bytes.to_str(decl.bytes[at..(at + len)]) ?? ""
+}
+
+test "icons sit on whole points, and interface icons in a box made for them" {
+    for screen in ["home", "charging", "busy", "grid", "list", "browse", "inspector", "menu", "sort", "device", "palette", "find", "drain", "drained", "backup", "receipt", "faults", "preview", "preview-video"] {
+        let scene = open_scene(build_demo_snapshot(screen))
+        let decl = scene.slab.v.decl
+        for ic in decl.icons {
+            // As asked for. A sheet that is still opening draws everything a little smaller.
+            let node = ic.node.to_u64()
+            let .Fixed { pt: w } = decl.w[node] else { assert false; return }
+            let .Fixed { pt: h } = decl.h[node] else { assert false; return }
+            assert w == std.f32.ceil(w) && h == std.f32.ceil(h)
+            if ic.spec.pt_size != 12.0 { continue }
+            let name = icon_name(decl, node)
+            let .Some((mark_w, mark_h)) = icon_size(name) else { dbg("${screen}: no size for ${name}"); assert false; return }
+            assert w == mark_w + 2.0 && h == mark_h + 2.0
+        }
+    }
+}
+
 /// Runs the toolkit's layout linter over each screen at the smallest, default and a large window.
 priv fn lint_screens(screens: [str]) {
     let sizes: [(f32, f32); 3] = [(WIN_MIN_W, WIN_MIN_H), (WIN_W, WIN_H), (1720.0, 1080.0)]
@@ -272,12 +570,14 @@ priv fn lint_screens(screens: [str]) {
     assert found.is_empty()
 }
 
-test "layout lint: welcome screens" { lint_screens(["home", "home-update", "charging", "busy", "unplugged"]) }
+test "layout lint: welcome screens" { lint_screens(["home", "home-update", "opening", "reading", "charging", "busy", "unplugged"]) }
 
-test "layout lint: library" { lint_screens(["grid", "new", "list", "browse", "empty", "loading", "update"]) }
+test "layout lint: library" { lint_screens(["grid", "new", "list", "browse", "empty", "loading", "waiting", "update"]) }
 
 test "layout lint: details and action bar" { lint_screens(["inspector", "multi", "transfer", "receipt"]) }
 
 test "layout lint: menus and palette" { lint_screens(["menu", "sort", "device", "palette", "find"]) }
+
+test "layout lint: preview" { lint_screens(["preview", "preview-video"]) }
 
 test "layout lint: sheets" { lint_screens(["drain", "draining", "drained", "backup", "delete", "rename", "faults"]) }

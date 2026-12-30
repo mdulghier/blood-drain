@@ -1,8 +1,7 @@
 /// Persistent JSON Import Journal tracking verified transfers per Android device serial.
 ///
-/// Uses stable metadata fingerprints (`storage_id + filename + size + modified`) rather than
-/// ephemeral MTP handles, so reconnecting after a cable yank or reboot accurately skips already-
-/// verified files and resumes only what remains.
+/// Recognizes a file by its name, size and modification time. Android numbers its folders anew on
+/// every connection, so neither they nor any other handle may be part of it.
 namespace transfer
 
 @derive(std.Json, Eq, Show)
@@ -43,11 +42,21 @@ pub struct Journal {
     pub sync_entries: Vec<SyncEntry> = []
 }
 
-/// Computes a stable cross-session identity key for an MTP object including its parent folder
-/// so identically named files in separate folders never collide.
+/// When the file was last written. Android reports the same time as its creation date.
+pub fn object_time(obj: mtp.ObjectInfo) -> str {
+    if !obj.modified_date.is_empty() { obj.modified_date.clone() } else { obj.capture_date.clone() }
+}
+
+/// The same for one file on every connection. Two files that share it are copies of each other.
 pub fn object_source_key(obj: mtp.ObjectInfo) -> str {
-    let ts = if !obj.capture_date.is_empty() { obj.capture_date } else { obj.modified_date }
-    "${obj.storage_id}:${obj.parent}:${obj.filename}:${obj.size}:${ts}"
+    "${obj.filename}:${obj.size}:${object_time(obj)}"
+}
+
+/// Compares the cheap parts first: a library is checked against every entry. Entries from before
+/// `source_key` lost its folder number match too, because the other fields say the same.
+priv fn JournalEntry.is_for(e: JournalEntry, device_serial: str, obj: mtp.ObjectInfo) -> bool {
+    e.size == obj.size && e.filename == obj.filename && e.device_serial == device_serial
+        && (e.modified == obj.modified_date || e.modified == obj.capture_date)
 }
 
 pub fn Journal.empty() -> Journal { Journal {} }
@@ -79,26 +88,23 @@ pub fn Journal.save(j: Journal, path: str) needs { std.sys.Fs } fails { std.sys.
 
 /// Returns the matching journal entry if `obj` from `device_serial` was previously imported.
 pub fn Journal.find_entry(j: Journal, device_serial: str, obj: mtp.ObjectInfo) -> Option<JournalEntry> {
-    let key = object_source_key(obj)
     for i in 0..j.entries.len() {
-        if j.entries[i].device_serial == device_serial && j.entries[i].source_key == key {
-            return .Some(j.entries[i].clone())
-        }
+        if j.entries[i].is_for(device_serial, obj) { return .Some(j.entries[i].clone()) }
     }
     .None
 }
 
 /// Returns true if `obj` from `device_serial` was already copied and verified in this journal.
 pub fn Journal.is_imported(j: Journal, device_serial: str, obj: mtp.ObjectInfo) -> bool {
-    j.find_entry(device_serial, obj).is_some()
+    for i in 0..j.entries.len() { if j.entries[i].is_for(device_serial, obj) { return true } }
+    false
 }
 
 /// Records a newly verified copy into the journal (updating in place if same key exists).
 pub fn Journal.record(mut j: Journal, move entry: JournalEntry) {
     for i in 0..j.entries.len() {
-        if j.entries[i].device_serial == entry.device_serial
-            && j.entries[i].source_key == entry.source_key
-        {
+        let old = j.entries[i]
+        if old.size == entry.size && old.filename == entry.filename && old.modified == entry.modified && old.device_serial == entry.device_serial {
             j.entries[i] = move entry
             return
         }

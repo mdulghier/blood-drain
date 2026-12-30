@@ -129,6 +129,12 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <!-- Videos on the phone are played through an address on this Mac only. -->
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>NSHumanReadableCopyright</key>
     <string>Blood Drain — Pure-Blood Android USB File Transfer for macOS</string>
 </dict>

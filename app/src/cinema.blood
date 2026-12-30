@@ -1,0 +1,74 @@
+/// The video in the preview. Its picture is a layer of the system's own player above the window's
+/// drawing, so it plays with full color and without copying frames around.
+namespace blood_drain
+
+pub linear struct Cinema {
+    player: Option<media.Player>
+    url: str
+    placed: ui.Rect
+    attached: bool
+    /// Until then the player still reports the time from before a jump.
+    settled_ns: u64
+}
+
+pub fn Cinema.new() -> Cinema { Cinema { player: .None, url: "", placed: ui.Rect.zero(), attached: false, settled_ns: 0u64 } }
+
+pub fn Cinema.play(mut c: Cinema, server: StreamServer, mut s: AppState, handle: u32, size: u64, mime: str) needs { std.sys.Random, media.Native, media.Video } {
+    c.stop(server)
+    let .Some(url) = publish(server.streams, server.port, s.session_gen, handle, size, mime) else { s.video.failed = true; return }
+    c.url = url
+    // `stop` left none behind.
+    if std.mem.replace(mut c.player, media.Player.open(c.url)) is .Some(old) { old.close() }
+    c.attached = false
+    c.placed = ui.Rect.zero()
+    if c.player is .Some(p) {
+        p.set_muted(s.video.muted)
+        s.video.playing = true
+    } else { s.video.failed = true }
+}
+
+pub fn Cinema.stop(mut c: Cinema, server: StreamServer) needs { media.Native, media.Video } {
+    if std.mem.replace(mut c.player, .None) is .Some(p) { p.close() }
+    if !c.url.is_empty() { withdraw(server.streams, c.url) }
+    c.url = ""
+}
+
+pub fn Cinema.set_playing(c: Cinema, on: bool) needs { media.Video } { if c.player is .Some(p) { p.set_playing(on) } }
+
+pub fn Cinema.set_muted(c: Cinema, on: bool) needs { media.Video } { if c.player is .Some(p) { p.set_muted(on) } }
+
+pub fn Cinema.seek(mut c: Cinema, at: f32, exact: bool, now_ns: u64) needs { media.Native, media.Video } {
+    if c.player is .Some(p) { p.seek(at.to_f64(), exact) }
+    c.settled_ns = now_ns + 300000000u64
+}
+
+/// Keeps the picture where the preview is and carries the player's time back. True when something
+/// that is drawn changed.
+pub fn Cinema.sync(mut c: Cinema, mut s: AppState, now_ns: u64) -> bool needs { media.Native, media.Video } {
+    let .Some(p) = c.player else { return false }
+    if !c.attached { c.attached = p.attach() }
+    // Sheets and menus are drawn by the window and would end up behind the picture.
+    let covered = s.modal != .None || s.menu != .None || s.palette_open
+    let want = if covered { ui.Rect.new(-9000.0, 0.0, 10.0, 10.0) } else { preview_stage(s, true) }
+    if want != c.placed {
+        p.place(want.x, want.y, want.w, want.h, s.win_h, 0.0)
+        c.placed = want
+    }
+    let now = p.playback()
+    let was = s.video
+    s.video.showing = now.showing
+    s.video.failed = now.failed
+    s.video.length = now.length.to_f32()
+    if now_ns >= c.settled_ns {
+        s.video.playing = now.playing
+        if was.scrub.is_none() { s.video.at = now.at.to_f32() }
+    }
+    let next = s.video
+    was.showing != next.showing || was.failed != next.failed || was.playing != next.playing || was.length != next.length
+        || std.f32.abs(was.at - next.at) > 0.02
+}
+
+pub fn Cinema.release(move c: Cinema) needs { media.Native, media.Video } {
+    let Cinema { player, .. } = move c
+    if move player is .Some(p) { p.close() }
+}

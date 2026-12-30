@@ -100,7 +100,9 @@ priv fn draw_tile(s: AppState, it: CatalogItem, w: f32, h: f32, p: Palette, mut 
         })
         v.stack("photo", ui.Box { w: .Fill, h: .Fill, style: well }) { mut v =>
             let media = it.info.is_image() || it.info.is_video()
-            if !draw_thumb(s, it, w, h, false, mut v) {
+            if !draw_thumb(s, it, w, h, false, mut v) && media && !s.no_thumb.contains(handle) {
+                breathing(mut v, "wait", w, h, p, p.well)
+            } else if !s.thumb_ids.lookup(handle).is_some() {
                 v.col("card", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.all(12.0) }) { mut v =>
                     let (icon, tint) = symbol_for_object(it.info, p)
                     symbol(mut v, "icon", icon, if media { 20.0 } else { 27.0 }, if media { p.tint(p.well, 0.22) } else { tint })
@@ -165,31 +167,34 @@ priv fn draw_tile_marks(it: CatalogItem, w: f32, h: f32, hover: bool, mut v: ui.
     }
 }
 
-/// Draws the thumbnail to cover or fit `w` by `h`. False when there is none yet.
+/// Draws the thumbnail to cover or fit `w` by `h`, never out of shape. False when there is none yet.
 priv fn draw_thumb(s: AppState, it: CatalogItem, w: f32, h: f32, fit: bool, mut v: ui.View<Msg>) -> bool {
     let .Some(id) = s.thumb_ids.lookup(it.info.handle) else { return false }
     if id.is_none() { return false }
-    let tw = it.info.thumb_width.to_f32()
-    let th = it.info.thumb_height.to_f32()
-    let ratio = if tw > 0.0 && th > 0.0 { tw / th } else { tile_aspect(it.info) }
-    let height = if fit { std.num.min<f32>(h, w / ratio) } else { std.num.max<f32>(h, w / ratio) }
+    let shape = item_shape(it, s.shapes)
+    for i in 0..s.late_shapes.len() { if s.late_shapes[i].0 == it.info.handle { shape = s.late_shapes[i].1 } }
+    let height = if fit { std.num.min<f32>(h, w / shape) } else { std.num.max<f32>(h, w / shape) }
     v.col("image", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.image("pixels", ui.Size { w: height * ratio, h: height }, id)
+        let soft = v.style(ui.Style { fade_enter: true, transition: .Curve(motion.SWIFT.enter) })
+        v.image_styled("pixels", ui.Size { w: height * shape, h: height }, id, soft)
     }
     true
 }
 
-/// The grid's own shape, waiting for the phone to answer.
+/// The grid's own shape, waiting for the phone to list a folder.
 priv fn draw_skeleton(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let width = content_width(s.win_w, s.inspector_open) - GRID_PAD * 2.0
-    let shape: [[f32; 5]; 4] = [[1.33, 0.75, 1.33, 1.33, 1.78], [1.33, 0.75, 1.33, 1.33, 1.0], [1.78, 1.33, 1.33, 0.75, 1.33], [1.33, 1.33, 1.0, 1.33, 0.75]]
-    let well = v.style(ui.Style { bg: .Some(p.tint(p.panel, 0.045)), radius: 7.0, corners: .Squircle })
-    v.col("skeleton", ui.Box { w: .Fill, h: .Fill, gap: GRID_GAP, pad: ui.Insets { left: GRID_PAD, top: HEADING_H, right: GRID_PAD } }) { mut v =>
+    let shape: [[f32; 5]; 4] = [[0.75, 0.75, 1.33, 0.75, 1.33], [1.33, 0.75, 0.75, 1.33, 0.75], [0.75, 1.33, 0.75, 0.75, 1.33], [1.33, 0.75, 1.33, 0.75, 0.75]]
+    let well = v.style(ui.Style { radius: 7.0, clip_children: true })
+    v.col("skeleton", ui.Box { w: .Fill, h: .Fill, gap: GRID_GAP, pad: ui.Insets { left: GRID_PAD, top: 14.0, right: GRID_PAD } }) { mut v =>
         for r in 0..4u64 {
             let sum = shape[r][0] + shape[r][1] + shape[r][2] + shape[r][3] + shape[r][4]
-            let h = (width - GRID_GAP * 4.0) / sum
+            let h = std.num.min<f32>((width - GRID_GAP * 4.0) / sum, GRID_ROW)
             v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: GRID_GAP }) { mut v =>
-                for i in 0..5u64 { v.rect("t_${i}", ui.Box { w: .Fixed { pt: h * shape[r][i] }, h: .Fill, style: well }) }
+                for i in 0..5u64 {
+                    let w = h * shape[r][i]
+                    v.stack("t_${i}", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: well }) { mut v => breathing(mut v, "wait", w, h, p, p.panel) }
+                }
             }
         }
     }
@@ -281,7 +286,7 @@ priv fn draw_list_row(s: AppState, it: CatalogItem, cols: Columns, p: Palette, m
             v.stack("thumb", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, style: well }) { mut v =>
                 if !draw_thumb(s, it, 28.0, 28.0, false, mut v) {
                     let (icon, tint) = symbol_for_object(it.info, p)
-                    v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => symbol(mut v, "icon", icon, if folder { 18.0 } else { 13.0 }, tint) }
+                    v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => if folder { symbol(mut v, "icon", icon, 18.0, tint) } else { icon_mark(mut v, "icon", icon, 0.0, tint) } }
                 }
             }
             filename_line(mut v, "label", it.info.filename, cols.name, ui.Font.sized(13.0, ui.FACE_REGULAR), p.text)
@@ -327,7 +332,7 @@ priv fn draw_inspector(s: AppState, p: Palette, mut v: ui.View<Msg>) {
 priv fn file_details(s: AppState, it: CatalogItem, p: Palette, mut v: ui.View<Msg>) {
     let w = INSPECTOR_W - 37.0
     let media = it.info.is_image() || it.info.is_video()
-    let h = if media { std.num.min<f32>(w / tile_aspect(it.info), 260.0) } else { 128.0 }
+    let h = if media { std.num.min<f32>(w / tile_aspect(it, s.shapes), 260.0) } else { 128.0 }
     let well = v.style(ui.Style { bg: .Some(p.well), radius: 9.0, clip_children: true })
     v.stack("preview", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: well }) { mut v =>
         if !draw_thumb(s, it, w, h, true, mut v) {

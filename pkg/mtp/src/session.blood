@@ -178,58 +178,42 @@ pub fn Session.get_object_info(mut s: Session, handle: u32) -> ObjectInfo needs 
 }
 
 /// Lists direct children of `(storage_id, parent)`.
-///
-/// Prefers `GetObjectHandles` + `GetObjectInfo` or bounded `GetObjectPropList` with automatic
-/// fallback when firmware rejects or mis-encodes `GetObjectPropList`, caching the quirk.
 pub fn Session.list_children(mut s: Session, storage_id: u32, parent: u32) -> Vec<ObjectInfo> needs { ptp.BulkPipe } fails { ptp.PtpError } {
-    // GetObjectHandles is always bounded to one directory level (never whole-device recursive).
-    let handles = s.get_object_handles(storage_id, parent)?
-    let out: Vec<ObjectInfo> = Vec.with_capacity<ObjectInfo>(handles.len())
+    s.list_children_with(storage_id, parent, |_, _| {})?
+}
 
-    // Fast path: if device supports GetObjectPropList and we have many entries, try per-object or
-    // parent-scoped batch prop list; if firmware fails, remember quirk and use GetObjectInfo.
-    if s.quirks.has_prop_list && !s.quirks.prop_list_failed && handles.len() >= 12u64 && parent != ptp.HANDLE_ROOT {
-        let tx = alloc_tx(mut s)
+/// Below this, asking for each object is as fast as asking for the folder.
+priv const BATCH_FROM: u64 = 6u64
+
+/// Like `list_children`, and calls `on_part` with how many tenths of the folder have been read.
+///
+/// Asks for one property of every child at a time: name, type, size, date. Android answers that from
+/// memory or with one `stat` per file, about twenty times faster than `GetObjectInfo` for each. It
+/// refuses "all properties" for folders with media in them.
+pub fn Session.list_children_with(
+    mut s: Session,
+    storage_id: u32,
+    parent: u32,
+    on_part: (u64, u64) -> (),
+) -> Vec<ObjectInfo> needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let handles = s.get_object_handles(storage_id, parent)?
+    // The root handle also stands for "every object on the phone" in a property list.
+    if s.quirks.has_prop_list && !s.quirks.prop_list_failed && handles.len() >= BATCH_FROM && parent != ptp.HANDLE_ROOT {
         let batch: Option<Vec<ObjectInfo>> = try {
-            // Param 1: ObjectHandle (parent folder), Param 2: Format (0=all), Param 3: PropCode (0xFFFFFFFF=all),
-            // Param 4: GroupCode (0), Param 5: Depth (1 = direct children only!)
-            let (raw, _) = ptp.trans_recv_data(
-                ptp.OP_GET_OBJECT_PROP_LIST,
-                tx,
-                [parent, 0u32, 0xFFFFFFFFu32, 0u32, 1u32],
-                MAX_META_BYTES,
-            )?
-            let parsed = decode_object_prop_list(raw.view_of(), storage_id, parent)?
-            .Some(move parsed)
+            .Some(s.list_by_property(storage_id, parent, handles.view_of(), on_part)?)
         } catch {
-            ptp.PtpError.Response { .. } => {
-                s.quirks.prop_list_failed = true
-                .None
-            }
-            ptp.PtpError.Protocol { .. } => {
-                s.quirks.prop_list_failed = true
-                .None
-            }
+            ptp.PtpError.Response { .. } => .None
+            ptp.PtpError.Protocol { .. } => .None
             _ => ?
         }
-        if move batch is .Some(parsed) {
-            // Filter out parent itself if firmware included depth 0 alongside depth 1.
-            let filtered: Vec<ObjectInfo> = Vec.with_capacity<ObjectInfo>(parsed.len())
-            for item in move parsed {
-                if item.handle != parent && !item.filename.is_empty() {
-                    filtered.push(move item)
-                }
-            }
-            if filtered.len() == handles.len() {
-                return filtered
-            }
-        }
+        if move batch is .Some(items) { return items }
+        s.quirks.prop_list_failed = true
     }
 
+    let out: Vec<ObjectInfo> = Vec.with_capacity<ObjectInfo>(handles.len())
     for i in 0..handles.len() {
-        let h = handles[i]
         let info: Option<ObjectInfo> = try {
-            .Some(s.get_object_info(h)?)
+            .Some(s.get_object_info(handles[i])?)
         } catch {
             ptp.PtpError.Response { code: 0x2009u16, .. } => .None // Handle vanished mid-listing
             _ => ?
@@ -237,6 +221,52 @@ pub fn Session.list_children(mut s: Session, storage_id: u32, parent: u32) -> Ve
         if move info is .Some(item) {
             out.push(move item)
         }
+        on_part((i + 1u64) * 10u64, handles.len())
+    }
+    out
+}
+
+priv fn Session.list_by_property(
+    mut s: Session,
+    storage_id: u32,
+    parent: u32,
+    handles: [u32],
+    on_part: (u64, u64) -> (),
+) -> Vec<ObjectInfo> needs { ptp.BulkPipe } fails { ptp.PtpError } {
+    let at: Map<u32, u64> = Map.new()
+    let items: Vec<ObjectInfo> = Vec.with_capacity<ObjectInfo>(handles.len())
+    for i in 0..handles.len() {
+        at.insert(handles[i], i)
+        items.push(ObjectInfo { handle: handles[i], storage_id, parent })
+    }
+    // Sizes and dates each touch every file, so they take most of the time.
+    let steps: [(u16, u64); 4] = [(ptp.PROP_OBJECT_FILE_NAME, 1u64), (ptp.PROP_OBJECT_FORMAT, 2u64), (ptp.PROP_OBJECT_SIZE, 6u64), (ptp.PROP_DATE_MODIFIED, 10u64)]
+    for step in steps {
+        let (prop, tenths) = step
+        let tx = alloc_tx(mut s)
+        // Object, format (any), property, group, depth (direct children only)
+        let (raw, _) = ptp.trans_recv_data(ptp.OP_GET_OBJECT_PROP_LIST, tx, [parent, 0u32, prop.to_u32(), 0u32, 1u32], MAX_META_BYTES)?
+        let part = decode_object_prop_list(raw.view_of(), storage_id, parent)?
+        for k in 0..part.len() {
+            // Some phones include the folder itself.
+            let .Some(ix) = at.lookup(part[k].handle) else { continue }
+            if prop == ptp.PROP_OBJECT_FILE_NAME { items[ix].filename = part[k].filename.clone() }
+            else if prop == ptp.PROP_OBJECT_FORMAT { items[ix].format = part[k].format }
+            else if prop == ptp.PROP_OBJECT_SIZE { items[ix].size = part[k].size }
+            else { items[ix].modified_date = part[k].modified_date.clone() }
+        }
+        if prop == ptp.PROP_OBJECT_FILE_NAME {
+            let named = 0u64
+            for i in 0..items.len() { if !items[i].filename.is_empty() { named += 1u64 } }
+            // A phone that leaves most of them out does not really support this.
+            if named * 2u64 < items.len() { fail .Protocol { message: "folder listing came back incomplete" } }
+        }
+        on_part(tenths * items.len(), items.len())
+    }
+    let out: Vec<ObjectInfo> = Vec.with_capacity<ObjectInfo>(items.len())
+    for item in move items {
+        // Deleted while we were asking.
+        if !item.filename.is_empty() { out.push(move item) }
     }
     out
 }

@@ -132,8 +132,69 @@ priv fn figures(size: f32, face: u8) -> ui.Font {
     ui.Font.sized(size, if face == ui.FACE_REGULAR { ui.FACE_TABULAR_MONO } else { face })
 }
 
+/// What a 12 pt medium symbol measures. The toolkit centers a symbol in its box and shrinks it to fit,
+/// so only a box made for this size keeps its lines on whole pixels. That is what makes icons sharp on
+/// displays without Retina.
+priv fn icon_size(name: str) -> Option<(f32, f32)> {
+    match name {
+        "checkmark" | "square.grid.2x2" | "arrow.up.forward.square" => .Some((13.0, 13.0))
+        "xmark" | "pencil" | "stop.fill" => .Some((12.0, 12.0))
+        "camera.viewfinder" | "eject" | "magnifyingglass" => .Some((14.0, 14.0))
+        "arrow.down.circle" | "arrow.triangle.2.circlepath" | "arrow.triangle.2.circlepath.circle" | "info.circle" | "power" | "xmark.circle.fill" => .Some((15.0, 15.0))
+        "sun.max" => .Some((16.0, 16.0))
+        "photo" | "film" | "folder" | "folder.fill" | "sidebar.right" => .Some((16.0, 13.0))
+        "folder.badge.plus" | "folder.badge.gearshape" => .Some((18.0, 14.0))
+        "internaldrive" => .Some((17.0, 13.0))
+        "arrow.up.arrow.down" => .Some((17.0, 14.0))
+        "list.bullet" => .Some((15.0, 11.0))
+        "chevron.left" | "chevron.right" => .Some((9.0, 13.0))
+        "play.fill" => .Some((11.0, 13.0))
+        "pause.fill" => .Some((10.0, 13.0))
+        "speaker.wave.2.fill" => .Some((18.0, 13.0))
+        "speaker.slash.fill" => .Some((13.0, 15.0))
+        "eye" => .Some((19.0, 13.0))
+        "bolt" => .Some((13.0, 16.0))
+        "arrow.down" | "arrow.up" => .Some((12.0, 14.0))
+        "arrow.down.to.line" | "iphone" => .Some((12.0, 15.0))
+        "arrow.clockwise" | "doc.text" | "doc.richtext" | "sdcard" => .Some((13.0, 15.0))
+        "waveform" | "moon" => .Some((14.0, 15.0))
+        "sparkles" | "trash" => .Some((14.0, 16.0))
+        "square.stack" => .Some((15.0, 17.0))
+        _ => .None
+    }
+}
+
+/// An interface icon. They all share one size. `slot` is the width it is centered in, so that labels
+/// below each other line up, or 0 for none.
+priv fn icon_mark(mut v: ui.View<Msg>, key: str, name: str, slot: f32, color: ui.Color) {
+    let (w, h) = icon_size(name) ?? (16.0, 16.0)
+    let box = ui.Size { w: w + 2.0, h: h + 2.0 }
+    let spec = ui.IconSpec { kind: .Symbol, weight: ui.FACE_MEDIUM, pt_size: 12.0, tint: .Color { color } }
+    if slot == 0.0 {
+        v.icon(key, name, box, spec)
+        v.decorative()
+        return
+    }
+    v.row(key, ui.Box { w: .Fixed { pt: slot }, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+        v.icon("mark", name, box, spec)
+        v.decorative()
+    }
+}
+
+/// A symbol of any size. The box is whole points, because the toolkit stretches the icon over a
+/// fraction of a pixel.
 priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: ui.Color) {
-    v.system_symbol(key, name, size + 3.0, size, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+    v.system_symbol(key, name, std.f32.ceil(size + 3.0), size, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+    v.decorative()
+}
+
+/// Holds the place of a picture that is on its way. Everything that waits breathes together.
+priv fn breathing(mut v: ui.View<Msg>, key: str, w: f32, h: f32, p: Palette, surface: ui.Color) {
+    v.canvas(key, ui.Size { w, h }) { mut c, _ =>
+        c.line(ui.canvas.Pt.new(0.0, h * 0.5), ui.canvas.Pt.new(w, h * 0.5), ui.canvas.StrokeStyle {
+            width: h, ink: p.tint(surface, 0.045), drift: .Breathe { period_ns: 1900000000u64, low: 0.30 }
+        })
+    }
     v.decorative()
 }
 
@@ -210,7 +271,7 @@ priv fn push_button(
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
-        if !icon.is_empty() { symbol(mut v, "icon", icon, 12.5, fg) }
+        if !icon.is_empty() { icon_mark(mut v, "icon", icon, 0.0, fg) }
         let text = ink(mut v, 13.0, if tone == .Ghost { ui.FACE_REGULAR } else { ui.FACE_MEDIUM }, fg)
         v.text("label", label, text)
         if !caps.is_empty() { keycaps(mut v, "caps", caps, if solid { fg } else { p.text2 }, if solid { rest } else { surface }, if solid { 0.18 } else { 0.10 }) }
@@ -231,7 +292,7 @@ priv fn icon_button(
     v.row(key, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
-        symbol(mut v, "icon", icon, 13.5, if active { p.text } else { p.text2 })
+        icon_mark(mut v, "icon", icon, 0.0, if active { p.text } else { p.text2 })
     }
 }
 

@@ -1,0 +1,187 @@
+/// The thread behind the preview: photos at full size, and thumbnails for files the phone has none for,
+/// which are all videos and some photos.
+namespace blood_drain
+
+@derive(Eq, Show)
+pub struct StillWant {
+    pub handle: u32
+    pub size: u64
+    /// Pixels of the longer side as it will be on screen.
+    pub longest: u32
+}
+
+/// Replaced as a whole when the preview moves on. A photo that is no longer in `keep` is given up
+/// halfway through.
+pub struct PreviewWants {
+    pub session_gen: u64 = 0u64
+    pub folder: str = ""
+    pub keep: Vec<u32> = []
+    pub stills: Vec<StillWant> = []
+    pub thumbs: Vec<ThumbWant> = []
+}
+
+pub struct ReadyStill {
+    pub session_gen: u64
+    pub handle: u32
+    pub longest: u32
+    /// `.None` when the photo could not be read.
+    pub still: Option<media.Still>
+}
+
+pub linear struct Previewer {
+    pub still_rx: std.sync.Channel<ReadyStill>
+    wants: std.sync.Shared<std.sync.Mutex<PreviewWants>>
+    poke: std.sync.Sink<bool>
+    thread: std.sys.Thread<()>
+}
+
+linear struct PreviewArgs {
+    wants: std.sync.Shared<std.sync.Mutex<PreviewWants>>
+    pokes: std.sync.Channel<bool>
+    link: PhoneLink
+    still_tx: std.sync.Sink<ReadyStill>
+    thumb_tx: std.sync.Sink<DecodedThumb>
+    streams: std.sync.Shared<std.sync.Mutex<Vec<Stream>>>
+    port: u16
+}
+
+pub fn spawn_previewer(worker: WorkerHandle, server: StreamServer) -> Option<Previewer> needs {
+    std.sys.Threads, std.sys.Fs, std.sys.Random, media.Native, media.Video
+} {
+    let wants = std.sync.Shared.new_mutex(PreviewWants {})
+    let pokes = std.sync.Channel.new<bool>(2u64)
+    let poke = pokes.sink()
+    let still_rx = std.sync.Channel.new<ReadyStill>(4u64)
+    let args = PreviewArgs {
+        wants: wants.share(), pokes: move pokes, still_tx: still_rx.sink(), thumb_tx: worker.thumb_rx.sink()
+        link: PhoneLink { reads: worker.read_tx.share(), cmds: worker.cmd_tx.share() }
+        streams: server.streams.share(), port: server.port
+    }
+    let started = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("blood-drain-preview") }) { move a => make_previews(move a) }
+    match move started {
+        .Ok(thread) => .Some(Previewer { still_rx: move still_rx, wants: move wants, poke: move poke, thread: move thread })
+        .Err(e) => {
+            end_previewer(move e.arg)
+            std.sync.Shared.release_mutex(move wants)
+            std.sync.Sink.release(move poke)
+            std.sync.Channel.release(move still_rx)
+            .None
+        }
+    }
+}
+
+/// Replaces the photos asked for before.
+pub fn Previewer.ask(p: Previewer, session_gen: u64, keep: Vec<u32>, stills: Vec<StillWant>) {
+    p.wants.with_mutex { mut w =>
+        w.enter(session_gen)
+        w.keep = keep.clone()
+        w.stills = stills.clone()
+    }
+    let _ = p.poke.try_send(true)
+}
+
+/// Queues a thumbnail to be made from the file itself.
+pub fn Previewer.make_thumb(p: Previewer, session_gen: u64, folder: str, want: ThumbWant) {
+    p.wants.with_mutex { mut w =>
+        w.enter(session_gen)
+        w.folder = folder.clone()
+        w.thumbs.push(want.clone())
+    }
+    let _ = p.poke.try_send(true)
+}
+
+priv fn PreviewWants.enter(mut w: PreviewWants, session_gen: u64) {
+    if w.session_gen != session_gen { w = PreviewWants { session_gen } }
+}
+
+pub fn Previewer.stop(move p: Previewer) {
+    let Previewer { still_rx, wants, poke, thread } = move p
+    wants.with_mutex { mut w => w = PreviewWants {} }
+    std.sync.Channel.close(still_rx)
+    std.sync.Sink.release(move poke)
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move wants)
+    std.sync.Channel.release(move still_rx)
+}
+
+priv fn end_previewer(move a: PreviewArgs) {
+    let PreviewArgs { wants, pokes, link, still_tx, thumb_tx, streams, .. } = move a
+    std.sync.Shared.release_mutex(move wants)
+    std.sync.Channel.release(move pokes)
+    link.release()
+    std.sync.Sink.release(move still_tx)
+    std.sync.Sink.release(move thumb_tx)
+    std.sync.Shared.release_mutex(move streams)
+}
+
+priv enum PreviewJob {
+    Photo { want: StillWant }
+    Thumb { want: ThumbWant }
+}
+
+priv fn make_previews(move a: PreviewArgs) needs { std.sys.Fs, std.sys.Random, media.Native, media.Video } {
+    defer end_previewer(move a)
+    while true {
+        let _ = try { a.pokes.recv()? } catch { _ => return }
+        while true {
+            // A photo someone is looking at goes before any thumbnail.
+            let next: Option<(u64, str, PreviewJob)> = a.wants.with_mutex { mut w =>
+                if w.stills.try_remove(0u64) is .Some(want) { .Some((w.session_gen, w.folder.clone(), PreviewJob.Photo { want })) }
+                else if w.thumbs.try_remove(0u64) is .Some(want) { .Some((w.session_gen, w.folder.clone(), PreviewJob.Thumb { want })) }
+                else { .None }
+            }
+            let .Some((session_gen, folder, job)) = move next else { break }
+            match move job {
+                .Photo { want } => {
+                    let .Some(file) = fetch(a, session_gen, want.handle, want.size, true) else { continue }
+                    let still = media.decode_still(file.view_of(), want.longest)
+                    let _ = a.still_tx.send(ReadyStill { session_gen, handle: want.handle, longest: want.longest, still: move still })
+                }
+                .Thumb { want } => make_thumb(a, session_gen, folder, want)
+            }
+        }
+    }
+}
+
+priv const LARGEST_PHOTO: u64 = 400000000u64
+priv const READ_PART: u64 = 2097152u64
+
+/// The whole file. `.None` when nobody waits for it any more; an empty one when the phone fails.
+priv fn fetch(a: PreviewArgs, session_gen: u64, handle: u32, size: u64, shown: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if size > LARGEST_PHOTO { return .Some(move out) }
+    out.reserve(size)
+    while out.len() < size {
+        let wanted = a.wants.with_mutex { w => w.session_gen == session_gen && (!shown || w.keep.contains(handle)) }
+        if !wanted { return .None }
+        let want = std.num.min<u64>(READ_PART, size - out.len())
+        let .Some(part) = a.link.read(session_gen, handle, out.len(), want.to_u32()) else { return .Some([]) }
+        if part.is_empty() { return .Some([]) }
+        out.push_bytes(part.view_of())
+    }
+    .Some(move out)
+}
+
+priv const THUMB_LONGEST: u32 = 512u32
+
+priv fn make_thumb(a: PreviewArgs, session_gen: u64, folder: str, want: ThumbWant) needs { std.sys.Fs, std.sys.Random, media.Native, media.Video } {
+    let made: Option<media.Still> = if want.video {
+        if want.mime.is_empty() { .None } else {
+            match publish(a.streams, a.port, session_gen, want.handle, want.size, want.mime) {
+                .Some(url) => {
+                    let frame = media.video_frame(url, THUMB_LONGEST)
+                    withdraw(a.streams, url)
+                    move frame
+                }
+                .None => .None
+            }
+        }
+    } else {
+        match fetch(a, session_gen, want.handle, want.size, false) { .Some(file) => media.decode_still(file.view_of(), THUMB_LONGEST), .None => .None }
+    }
+    let .Some(still) = move made else { return }
+    let pic = image.Image { w: still.w.to_u32(), h: still.h.to_u32(), pixels: still.rgba.clone() }
+    let jpg: Option<Vec<u8>> = try { .Some(image.jpeg_encode_420(pic, 84u32)?) } catch { _ => .None }
+    if move jpg is .Some(bytes) { cache_thumb(folder, want.key, bytes.view_of()) }
+    let _ = a.thumb_tx.send(DecodedThumb { session_gen, handle: want.handle, w: still.w, h: still.h, rgba: move still.rgba })
+}

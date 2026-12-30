@@ -254,8 +254,12 @@ pub struct ProgressSnapshot {
     pub speed_samples: Vec<u64> = []
 }
 
+/// Lets the caller use the phone between two files.
+priv fn take_break(mut sess: mtp.Session, between: |mut mtp.Session| -> ()) { between(mut sess) }
+
 /// Runs a batch transfer (selected files or full Drain), updating the persistent `Journal`
-/// incrementally after every verified file so an abrupt USB disconnect never loses progress.
+/// as files are verified, so an abrupt USB disconnect loses next to no progress. `between` runs after
+/// each file and may use the phone.
 pub fn run_download_batch(
     mut sess: mtp.Session,
     device_serial: str,
@@ -268,6 +272,7 @@ pub fn run_download_batch(
     journal_path: Option<str>,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>,
     progress: std.sync.Shared<std.sync.Mutex<ProgressSnapshot>>,
+    between: |mut mtp.Session| -> (),
 ) -> TransferReceipt needs { ptp.BulkPipe, std.sys.Fs } {
     let receipt = TransferReceipt {
         device_serial: device_serial.clone()
@@ -287,6 +292,8 @@ pub fn run_download_batch(
         p.grand_total = grand_total
     }
 
+    let unsaved_files = 0u64
+    let unsaved_bytes = 0u64
     for i in 0..items.len() {
         let obj = items[i].clone()
         if is_cancelled(cancel) {
@@ -347,6 +354,7 @@ pub fn run_download_batch(
             e => .Err(e)
         }
 
+        take_break(mut sess, between)
         match move outcome {
             .Ok(.Copied { handle, filename, dest_path, bytes, digest_hex }) => {
                 done_bytes += obj.size
@@ -360,20 +368,22 @@ pub fn run_download_batch(
                     dest_path: dest_path.clone()
                     digest_hex: digest_hex.clone()
                 })
-                let mod_ts = if !obj.capture_date.is_empty() { obj.capture_date.clone() } else { obj.modified_date.clone() }
-                journal.record(JournalEntry {
+                                journal.record(JournalEntry {
                     device_serial: device_serial.clone()
                     source_key: object_source_key(obj)
                     filename
                     size: obj.size
-                    modified: mod_ts
+                    modified: object_time(obj)
                     dest_path
                     digest_hex
                 })
-                if journal_path is .Some(jp) {
-                    let _ = try { journal.save(jp)? } catch {
-                        e => receipt.errors.push("Warning: could not update import journal (${e})")
-                    }
+                // The whole file is rewritten each time, so not after every photo.
+                unsaved_files += 1u64
+                unsaved_bytes += bytes
+                if unsaved_files >= 32u64 || unsaved_bytes >= 512000000u64 {
+                    save_journal(journal, journal_path, mut receipt)
+                    unsaved_files = 0u64
+                    unsaved_bytes = 0u64
                 }
                 progress.with_mutex { mut p =>
                     p.file_index = i + 1u64
@@ -411,7 +421,15 @@ pub fn run_download_batch(
             }
         }
     }
+    if unsaved_files > 0u64 { save_journal(journal, journal_path, mut receipt) }
     receipt
+}
+
+priv fn save_journal(journal: Journal, path: Option<str>, mut receipt: TransferReceipt) needs { std.sys.Fs } {
+    let .Some(jp) = path else { return }
+    let _ = try { journal.save(jp)? } catch {
+        e => receipt.errors.push("Warning: could not update import journal (${e})")
+    }
 }
 
 /// Streams a local Mac file onto the Android device into `(storage_id, parent)`.

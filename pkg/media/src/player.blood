@@ -1,0 +1,173 @@
+/// Video through AVFoundation: playback in a layer above the window's own drawing, and still frames.
+/// Everything but `video_frame` belongs to the main thread.
+namespace media
+
+pub shareable extern service Video {
+    @objc_class("NSURL") fn url_class() -> Ref;
+    @objc_class("NSApplication") fn application_class() -> Ref;
+    @objc_class("AVPlayer") fn player_class() -> Ref;
+    @objc_class("AVPlayerLayer") fn player_layer_class() -> Ref;
+    @objc_class("AVURLAsset") fn asset_class() -> Ref;
+    @objc_class("AVAssetImageGenerator") fn generator_class() -> Ref;
+    @objc_class("CATransaction") fn transaction_class() -> Ref;
+    @objc("URLWithString:") fn url(cls: Ref, text: Ref) -> Option<Ref>;
+    @objc("playerWithURL:") fn player(cls: Ref, url: Ref) -> Ref;
+    @objc("playerLayerWithPlayer:") fn layer_for(cls: Ref, player: Ref) -> Ref;
+    @objc("play") fn play(player: Ref);
+    @objc("pause") fn pause(player: Ref);
+    @objc("rate") fn rate(player: Ref) -> f32;
+    @objc("setMuted:") fn set_muted(player: Ref, on: bool);
+    @objc("currentTime") fn now(player: Ref) -> Time;
+    @objc("currentItem") fn item(player: Ref) -> Option<Ref>;
+    @objc("status") fn status(item: Ref) -> i64;
+    @objc("duration") fn duration(item: Ref) -> Time;
+    @objc("seekToTime:toleranceBefore:toleranceAfter:") fn seek(player: Ref, move to: Time, move before: Time, move after: Time);
+    @objc("isReadyForDisplay") fn showing(layer: Ref) -> bool;
+
+    @objc("sharedApplication") fn app(cls: Ref) -> Ref;
+    @objc("windows") fn windows(app: Ref) -> Ref;
+    @objc("count") fn count(list: Ref) -> u64;
+    @objc("objectAtIndex:") fn at(list: Ref, ix: u64) -> Ref;
+    @objc("isVisible") fn visible(window: Ref) -> bool;
+    @objc("contentView") fn content(window: Ref) -> Option<Ref>;
+    @objc("layer") fn layer(view: Ref) -> Option<Ref>;
+    @objc("addSublayer:") fn add_sublayer(layer: Ref, child: Ref);
+    @objc("removeFromSuperlayer") fn remove(layer: Ref);
+    @objc("setFrame:") fn set_frame(layer: Ref, move rect: Frame);
+    @objc("setZPosition:") fn set_z(layer: Ref, z: f64);
+    @objc("setCornerRadius:") fn set_radius(layer: Ref, r: f64);
+    @objc("setMasksToBounds:") fn set_masks(layer: Ref, on: bool);
+    @objc("begin") fn begin(cls: Ref);
+    @objc("commit") fn commit(cls: Ref);
+    @objc("setDisableActions:") fn still(cls: Ref, on: bool);
+
+    @objc("assetWithURL:") fn asset(cls: Ref, url: Ref) -> Ref;
+    @objc("assetImageGeneratorWithAsset:") fn generator(cls: Ref, asset: Ref) -> Ref;
+    @objc("setAppliesPreferredTrackTransform:") fn upright(generator: Ref, on: bool);
+    @objc("setMaximumSize:") fn max_size(generator: Ref, move size: Extent);
+    @objc("copyCGImageAtTime:actualTime:error:") fn frame(generator: Ref, move at: Time, actual: u64, error: u64) -> Option<Ref>;
+}
+
+/// A video in the window.
+pub linear struct Player {
+    player: Ref
+    layer: Ref
+}
+
+@derive(Copy, Eq, Show)
+pub struct Playback {
+    /// The first frame is on screen.
+    pub showing: bool = false
+    pub failed: bool = false
+    pub playing: bool = false
+    pub at: f64 = 0.0
+    pub length: f64 = 0.0
+}
+
+/// Loads `url` and starts playing it as soon as it can. `.None` for a malformed address.
+pub fn Player.open(url: str) -> Option<Player> needs { Native, Video } {
+    let pool = Native.pool_push()
+    defer Native.pool_pop(pool)
+    provide { std.mem.Arena } { open_in_pool(url) }
+}
+
+priv fn open_in_pool(url: str) -> Option<Player> needs { std.mem.Arena, Native, Video } {
+    let text = try { std.ffi.CStr.from_str(url)? } catch { _ => return .None }
+    let name = Native.string(Native.string_class(), text)
+    let .Some(address) = Video.url(Video.url_class(), name) else { return .None }
+    let player = Video.player(Video.player_class(), address)
+    let layer = Video.layer_for(Video.player_layer_class(), player)
+    Video.set_z(layer, 1000.0)
+    Video.set_masks(layer, true)
+    Video.play(player)
+    .Some(Player { player: Native.retain(player), layer: Native.retain(layer) })
+}
+
+/// Puts the picture at `x`, `y` in the window, in points from its top left corner. `window_h` is the
+/// height of the window's content. Call it again whenever that changes.
+pub fn Player.place(p: Player, x: f32, y: f32, w: f32, h: f32, window_h: f32, radius: f32) needs { Native, Video } {
+    let tx = Video.transaction_class()
+    Video.begin(tx)
+    // Layers glide to a new place unless told not to.
+    Video.still(tx, true)
+    Video.set_frame(p.layer, Frame { x: x.to_f64(), y: (window_h - y - h).to_f64(), w: w.to_f64(), h: h.to_f64() })
+    Video.set_radius(p.layer, radius.to_f64())
+    Video.commit(tx)
+}
+
+/// Adds the picture to the app's window. False when there is none.
+pub fn Player.attach(p: Player) -> bool needs { Native, Video } {
+    let pool = Native.pool_push()
+    defer Native.pool_pop(pool)
+    let windows = Video.windows(Video.app(Video.application_class()))
+    for i in 0..Video.count(windows) {
+        let window = Video.at(windows, i)
+        if !Video.visible(window) { continue }
+        let .Some(view) = Video.content(window) else { continue }
+        let .Some(root) = Video.layer(view) else { continue }
+        Video.add_sublayer(root, p.layer)
+        return true
+    }
+    false
+}
+
+pub fn Player.playback(p: Player) -> Playback needs { Native, Video } {
+    let pool = Native.pool_push()
+    defer Native.pool_pop(pool)
+    let out = Playback {
+        showing: Video.showing(p.layer)
+        playing: Video.rate(p.player) != 0.0
+        at: seconds(Video.now(p.player))
+    }
+    if Video.item(p.player) is .Some(item) {
+        out.failed = Video.status(item) == 2i64
+        out.length = seconds(Video.duration(item))
+    }
+    out
+}
+
+priv fn seconds(t: Time) -> f64 needs { Native } {
+    let s = Native.time_seconds(t)
+    if std.f64.is_finite(s) && s > 0.0 { s } else { 0.0 }
+}
+
+pub fn Player.set_playing(p: Player, on: bool) needs { Video } { if on { Video.play(p.player) } else { Video.pause(p.player) } }
+
+pub fn Player.set_muted(p: Player, on: bool) needs { Video } { Video.set_muted(p.player, on) }
+
+/// Jumps to `at` seconds. `exact` finds the very frame, which takes longer than the nearest key frame.
+pub fn Player.seek(p: Player, at: f64, exact: bool) needs { Native, Video } {
+    let slack = if exact { 0.0 } else { 0.4 }
+    Video.seek(p.player, Native.time_make(at, 600i32), Native.time_make(slack, 600i32), Native.time_make(slack, 600i32))
+}
+
+pub fn Player.close(move p: Player) needs { Native, Video } {
+    let pool = Native.pool_push()
+    defer Native.pool_pop(pool)
+    let Player { player, layer } = move p
+    Video.pause(player)
+    Video.remove(layer)
+    Native.release(layer)
+    Native.release(player)
+}
+
+/// A frame from the start of a video, upright and at most `longest` pixels long. Waits for the video
+/// to load, so not on the main thread.
+pub fn video_frame(url: str, longest: u32) -> Option<Still> needs { Native, Video } {
+    let pool = Native.pool_push()
+    defer Native.pool_pop(pool)
+    provide { std.mem.Arena } { frame_in_pool(url, longest) }
+}
+
+priv fn frame_in_pool(url: str, longest: u32) -> Option<Still> needs { std.mem.Arena, Native, Video } {
+    let text = try { std.ffi.CStr.from_str(url)? } catch { _ => return .None }
+    let name = Native.string(Native.string_class(), text)
+    let .Some(address) = Video.url(Video.url_class(), name) else { return .None }
+    let asset = Video.asset(Video.asset_class(), address)
+    let generator = Video.generator(Video.generator_class(), asset)
+    Video.upright(generator, true)
+    Video.max_size(generator, Extent { w: longest.to_f64(), h: longest.to_f64() })
+    let .Some(image) = Video.frame(generator, Native.time_make(0.3, 600i32), 0u64, 0u64) else { return .None }
+    defer Native.release(image)
+    pixels(image)
+}

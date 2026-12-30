@@ -61,6 +61,7 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
         }
     }
     if count == 1u64 && s.selected.len() == 1u64 {
+        rows.push(act("Preview", "eye", ["Space"], .OpenPreview { handle: s.selected[0] }))
         rows.push(act("Rename…", "pencil", [], .OpenRenameModal { handle: s.selected[0] }))
     }
     if !s.selected.is_empty() {
@@ -79,7 +80,7 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
     for i in 0..7u64 {
         rows.push(PaletteRow {
             group: "Go to", title: sections[i].title(), icon: sections[i].icon()
-            detail: "${s.counts[i]}"
+            detail: grouped(s.counts[i])
             caps: ["⌘", "${i + 1u64}"]
             msg: .SelectNav { section: sections[i] }
         })
@@ -95,7 +96,7 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
 
     let view_rows: [PaletteRow; 5] = [
         act(if s.view_mode == .Grid { "Show as list" } else { "Show as grid" }, if s.view_mode == .Grid { "list.bullet" } else { "square.grid.2x2" }, [], .SetViewMode { mode: if s.view_mode == .Grid { .List } else { .Grid } }),
-        act(if s.inspector_open { "Hide details" } else { "Show details" }, "sidebar.right", ["Space"], .ToggleInspector),
+        act(if s.inspector_open { "Hide details" } else { "Show details" }, "sidebar.right", ["⌘", "I"], .ToggleInspector),
         act(if s.dark { "Use light appearance" } else { "Use dark appearance" }, if s.dark { "sun.max" } else { "moon" }, ["⇧", "⌘", "L"], .ToggleTheme),
         act("Refresh files", "arrow.clockwise", ["⌘", "R"], .Refresh),
         act("Eject ${model}", "eject", [], .DisconnectDevice),
@@ -106,7 +107,7 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
         rows.push(move row)
     }
     if is_demo {
-        let lab = act("Simulate USB faults…", "bolt.horizontal", [], .OpenFaultLab)
+        let lab = act("Simulate USB faults…", "bolt", [], .OpenFaultLab)
         lab.group = "View and phone"
         rows.push(move lab)
     }
@@ -154,7 +155,14 @@ pub fn palette_rows(s: AppState) -> Vec<PaletteRow> {
 
 /// "1 file", "14 files".
 pub fn plural(n: u64, noun: str) -> str {
-    if n == 1u64 { "1 ${noun}" } else { "${n} ${noun}s" }
+    if n == 1u64 { "1 ${noun}" } else { "${grouped(n)} ${noun}s" }
+}
+
+/// "3,794"
+pub fn grouped(n: u64) -> str {
+    if n < 1000u64 { return "${n}" }
+    let rest = n % 1000u64
+    "${grouped(n / 1000u64)},${rest / 100u64}${rest / 10u64 % 10u64}${rest % 10u64}"
 }
 
 pub fn storage_title(st: mtp.StorageInfo, ix: u64) -> str {

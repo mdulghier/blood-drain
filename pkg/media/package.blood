@@ -1,0 +1,23 @@
+/// Photos and videos through ImageIO and AVFoundation, called directly from Blood (zero custom C).
+Package {
+    name: "media"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "CF*", "CG*", "CMTime*", "objc_*",
+            "NSString", "NSNumber", "NSMutableDictionary", "NSURL", "NSApplication",
+            "AVPlayer", "AVPlayerLayer", "AVURLAsset", "AVAssetImageGenerator", "CATransaction",
+            "stringWithUTF8String:", "numberWithInt:", "numberWithBool:", "dictionary", "setObject:forKey:",
+            "objectForKey:", "intValue", "URLWithString:", "sharedApplication", "windows", "count",
+            "objectAtIndex:", "contentView", "layer", "isVisible", "addSublayer:", "removeFromSuperlayer",
+            "playerWithURL:", "playerLayerWithPlayer:", "play", "pause", "rate", "currentItem", "status",
+            "duration", "currentTime", "seekToTime:toleranceBefore:toleranceAfter:", "setMuted:",
+            "setFrame:", "setZPosition:", "isReadyForDisplay", "begin", "commit", "setDisableActions:",
+            "assetWithURL:", "assetImageGeneratorWithAsset:", "setAppliesPreferredTrackTransform:",
+            "setMaximumSize:", "copyCGImageAtTime:actualTime:error:", "setCornerRadius:", "setMasksToBounds:",
+        ]
+        macos: Link {
+            frameworks: ["AppKit", "AVFoundation", "CoreFoundation", "CoreGraphics", "CoreMedia", "ImageIO", "QuartzCore"]
+        }
+    }
+}

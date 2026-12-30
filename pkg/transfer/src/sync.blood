@@ -390,6 +390,7 @@ pub fn run_incremental_backup(
     journal_path: Option<str>,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>,
     progress: std.sync.Shared<std.sync.Mutex<ProgressSnapshot>>,
+    between: |mut mtp.Session| -> (),
 ) -> TransferReceipt needs { ptp.BulkPipe, std.sys.Fs } {
     let receipt = TransferReceipt {
         device_serial: device_serial.clone()
@@ -445,6 +446,7 @@ pub fn run_incremental_backup(
             e => .Err(e)
         }
 
+        take_break(mut sess, between)
         match move step_res {
             .Ok(.Some((bytes, digest_hex))) => {
                 receipt.copied_count += 1u64
