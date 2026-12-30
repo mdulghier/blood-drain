@@ -18,7 +18,7 @@ priv fn draw_welcome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             draw_cable(mut v, "cable", 40.0, h - phone_y - phone_h, !stuck, p)
         }
         v.row("phone_at", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: phone_x, top: phone_y } }) { mut v =>
-            // Colorless while the phone is there but cannot share. Ember means it can flow.
+            // Colorless while the phone is there but cannot share. Blood red means it can flow.
             let tint: Option<ui.Color> = if stuck { .Some(p.tint(p.base, if p.dark { 0.30 } else { 0.22 })) } else { .None }
             // It runs low while the phone opens, then fills as the files are read.
             let level = if !reading { 0.64 } else if s.reading is .Some((done, total)) { 0.08 + 0.92 * read_part(done, total) } else { 0.08 }
