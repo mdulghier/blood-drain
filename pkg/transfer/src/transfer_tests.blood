@@ -12,6 +12,15 @@ test "filename sanitization blocks path traversal and control bytes" {
     assert format_mtp_date("20261229T091422") == "2026-12-29 09:14"
 }
 
+/// Counts the temporary files of unfinished downloads in `dir`.
+priv fn temp_files(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = 0u64
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.contains(".blood-drain-") && e.name.ends_with(".part") { n += 1u64 }
+    }
+    n
+}
+
 test "gold-standard Drain resilience: disconnect mid-transfer, reconnect, complete with zero loss or .part leaks" {
     provide { std.sys.MemFs } {
         let dest = "/mac/Pictures/BloodDrain"
@@ -71,12 +80,9 @@ test "gold-standard Drain resilience: disconnect mid-transfer, reconnect, comple
             assert r1.remaining_count == 4u64 - r1.copied_count
         }
 
-        // Verify ZERO stray .part files exist anywhere in /mac/Pictures/BloodDrain/2026/12!
+        // The file that was cut off must not leave its temporary copy behind.
         let month_dir = "/mac/Pictures/BloodDrain/2026/12"
-        let mid_entries = std.sys.Fs.list(month_dir)?
-        for i in 0..mid_entries.len() {
-            assert !mid_entries[i].name.ends_with(".blood-drain.part")
-        }
+        assert temp_files(month_dir)? == 0u64
 
         // Phase 2: Reconnect USB cable (clear disconnect fault) and re-run Drain!
         shared.with_mutex { mut r =>
@@ -193,7 +199,8 @@ test "safety guards: delete_object refuses 0xFFFFFFFF and free-space refuses tam
             let cam = sess.list_children(storages[0].storage_id, dcim[0].handle)?
             let photo = cam[0].clone()
 
-            let out = download_one_atomic(mut sess, photo.clone(), "/mac/out", false, .Rename, cancel) { _, _ => {} }?
+            let broke_off = false
+            let out = download_one_atomic(mut sess, photo.clone(), "/mac/out", false, .Rename, cancel, mut broke_off) { _, _ => {} }?
             let (dest_path, digest_hex) = match move out {
                 .Copied { dest_path, digest_hex, .. } => (dest_path, digest_hex)
                 _ => { assert false; return }
@@ -425,6 +432,285 @@ test "the time left follows a lasting slowdown, and says nothing while the phone
         r.run(8u64, 80000000u64)
         let after = r.left * 9u64 / 8u64 / 80000000u64
         assert r.pace.left_s * 10u64 > after * 6u64 && r.pace.left_s * 10u64 < after * 15u64
+    }
+}
+
+/// Presses Stop as soon as a big piece arrives, which only the contents of a big file are.
+layer StopInBigFile(cancel: std.sync.Shared<std.sync.Atomic<bool>>): ptp.BulkPipe needs { ptp.BulkPipe } {
+    fn max_packet_out() -> u32 { ptp.BulkPipe.max_packet_out() }
+    fn max_packet_in() -> u32 { ptp.BulkPipe.max_packet_in() }
+    fn write_bulk(data: [u8], timeout_ms: u32) -> u64 fails { ptp.PtpError } { ptp.BulkPipe.write_bulk(data, timeout_ms)? }
+    fn read_bulk(mut dst: [u8], timeout_ms: u32) -> u64 fails { ptp.PtpError } {
+        let n = ptp.BulkPipe.read_bulk(mut dst, timeout_ms)?
+        if n >= 60000u64 { cancel.with { a => a.store(true, .Relaxed) } }
+        n
+    }
+    fn clear_halt_in() fails { ptp.PtpError } { ptp.BulkPipe.clear_halt_in()? }
+    fn clear_halt_out() fails { ptp.PtpError } { ptp.BulkPipe.clear_halt_out()? }
+}
+
+priv fn on_phone(r: demo.Responder, name: str) -> mtp.ObjectInfo {
+    let .Some(ix) = r.objects.find_index { o => o.info.filename == name } else { return mtp.ObjectInfo {} }
+    r.objects[ix].info.clone()
+}
+
+/// A small file, one that arrives in several pieces, and another small one.
+priv fn small_big_small(r: demo.Responder) -> Vec<mtp.ObjectInfo> {
+    [on_phone(r, "FieldNotes_2026.txt"), on_phone(r, "straße_rain_4k60.mp4"), on_phone(r, "BoardingPass_SFO_NRT.pdf")]
+}
+
+priv fn plan_for(items: [mtp.ObjectInfo], backup_dir: str) -> SyncPlan {
+    SyncPlan {
+        backup_dir: backup_dir.clone()
+        new_files: items.len()
+        items: [SyncCandidate { info: o.clone(), rel_path: o.filename.clone(), storage_name: "", is_update: false } for o in items]
+    }
+}
+
+test "stopping in the middle of a file ends the batch and leaves the phone alone until it is reset" {
+    let resp = demo.Responder.pixel_demo()
+    let items = small_big_small(resp)
+    let shared = std.sync.Shared.new_mutex(resp)
+    defer std.sync.Shared.release_mutex(move shared)
+    let cancel = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let prog = std.sync.Shared.new_mutex(ProgressSnapshot {})
+    defer std.sync.Shared.release_mutex(move prog)
+
+    provide { std.sys.MemFs, demo.DemoPipe(shared.share()), StopInBigFile(cancel) } {
+        for backup in [false, true] {
+            shared.with_mutex { mut r => r.reconnect() }
+            cancel.with { a => a.store(false, .Relaxed) }
+            let sess = mtp.Session.open()?
+            let j = Journal.empty()
+            let breaks = 0u64
+            let (dir, jpath) = ("/mac/${backup}", "/mac/${backup}.json")
+            let r = if backup {
+                run_incremental_backup(mut sess, "A", plan_for(items.view_of(), dir), mut j, .Some(jpath.clone()), cancel, prog) { mut _s => breaks += 1u64 }
+            } else {
+                run_download_batch(mut sess, "A", items.view_of(), dir, false, .Rename, true, mut j, .Some(jpath.clone()), cancel, prog) { mut _s => breaks += 1u64 }
+            }
+            assert r.cancelled && r.needs_resync && r.failed_count == 0u64
+            assert r.copied_count == 1u64 && r.remaining_count == 2u64 && breaks == 1u64
+            assert std.sys.Fs.list(dir)?.len() == 1u64 && temp_files(dir)? == 0u64
+            // What was finished before is on record.
+            let saved = Journal.load(jpath)
+            assert saved.entries.len() + saved.sync_entries.len() == 1u64
+        }
+    }
+}
+
+test "a phone that falls silent in the middle of a file ends the batch, and the rest is counted as not copied" {
+    let resp = demo.Responder.pixel_demo()
+    let items = small_big_small(resp)
+    let shared = std.sync.Shared.new_mutex(resp)
+    defer std.sync.Shared.release_mutex(move shared)
+    let cancel = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let prog = std.sync.Shared.new_mutex(ProgressSnapshot {})
+    defer std.sync.Shared.release_mutex(move prog)
+
+    provide { std.sys.MemFs, demo.DemoPipe(shared.share()) } {
+        for backup in [false, true] {
+            shared.with_mutex { mut r => r.reconnect() }
+            let sess = mtp.Session.open()?
+            shared.with_mutex { mut r => r.faults.timeout_after_bytes = .Some(100000u64) }
+            let j = Journal.empty()
+            let breaks = 0u64
+            let dir = "/mac/${backup}"
+            let r = if backup {
+                run_incremental_backup(mut sess, "A", plan_for(items.view_of(), dir), mut j, .None, cancel, prog) { mut _s => breaks += 1u64 }
+            } else {
+                run_download_batch(mut sess, "A", items.view_of(), dir, false, .Rename, true, mut j, .None, cancel, prog) { mut _s => breaks += 1u64 }
+            }
+            assert r.needs_resync && !r.cancelled && !r.disconnected
+            assert r.copied_count == 1u64 && r.failed_count == 1u64 && r.remaining_count == 1u64
+            assert r.errors.len() == 1u64 && r.headline().contains("1 not copied yet")
+            assert breaks == 1u64 && temp_files(dir)? == 0u64
+        }
+    }
+}
+
+test "a file the phone refuses or the Mac cannot place does not keep the others from being copied" {
+    let resp = demo.Responder.pixel_demo()
+    let items = small_big_small(resp)
+    // Its month folder cannot be created.
+    items[1].capture_date = "20250101T000000"
+    items[1].modified_date = "20250101T000000"
+    items.insert(1u64, mtp.ObjectInfo { handle: 9999u32, filename: "gone.jpg", size: 10u64, capture_date: "20261101T000000", modified_date: "20261101T000000" })?
+    let shared = std.sync.Shared.new_mutex(resp)
+    defer std.sync.Shared.release_mutex(move shared)
+    let cancel = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let prog = std.sync.Shared.new_mutex(ProgressSnapshot {})
+    defer std.sync.Shared.release_mutex(move prog)
+
+    provide { std.sys.MemFs, demo.DemoPipe(shared.share()) } {
+        let sess = mtp.Session.open()?
+        std.sys.Fs.make_dir_all("/mac/out")?
+        std.sys.Fs.write("/mac/out/2025", [1u8])?
+        let j = Journal.empty()
+        let r = run_download_batch(mut sess, "A", items.view_of(), "/mac/out", true, .Rename, true, mut j, .None, cancel, prog, |mut _s| {})
+        assert r.copied_count == 2u64 && r.failed_count == 2u64 && r.remaining_count == 0u64 && !r.needs_resync
+
+        let plan = plan_for(items.view_of(), "/mac/backup")
+        plan.items[2].rel_path = "blocked/clip.mp4"
+        std.sys.Fs.make_dir_all("/mac/backup")?
+        std.sys.Fs.write("/mac/backup/blocked", [1u8])?
+        let b = run_incremental_backup(mut sess, "A", plan, mut j, .None, cancel, prog, |mut _s| {})
+        assert b.copied_count == 2u64 && b.failed_count == 2u64 && b.remaining_count == 0u64 && !b.needs_resync
+    }
+}
+
+test "stopping between two files needs no reset" {
+    let resp = demo.Responder.pixel_demo()
+    let items = small_big_small(resp)
+    let shared = std.sync.Shared.new_mutex(resp)
+    defer std.sync.Shared.release_mutex(move shared)
+    let cancel = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let prog = std.sync.Shared.new_mutex(ProgressSnapshot {})
+    defer std.sync.Shared.release_mutex(move prog)
+
+    provide { std.sys.MemFs, demo.DemoPipe(shared.share()) } {
+        let sess = mtp.Session.open()?
+        let j = Journal.empty()
+        for backup in [false, true] {
+            cancel.with { a => a.store(false, .Relaxed) }
+            let r = if backup {
+                run_incremental_backup(mut sess, "A", plan_for(items.view_of(), "/mac/b"), mut j, .None, cancel, prog) { mut _s => cancel.with { a => a.store(true, .Relaxed) } }
+            } else {
+                run_download_batch(mut sess, "A", items.view_of(), "/mac/a", false, .Rename, true, mut j, .None, cancel, prog) { mut _s => cancel.with { a => a.store(true, .Relaxed) } }
+            }
+            assert r.cancelled && !r.needs_resync && r.copied_count == 1u64 && r.remaining_count == 2u64
+        }
+    }
+}
+
+test "only a complete answer or an unplugged phone leaves nothing to reset" {
+    assert breaks_off_answer(.Io { message: "disk full" }) && breaks_off_answer(.Cancelled)
+    assert breaks_off_answer(.Ptp { err: .Truncated }) && breaks_off_answer(.Ptp { err: .Stall })
+    assert breaks_off_answer(.Ptp { err: .Protocol { message: "" } })
+    assert breaks_off_answer(.Ptp { err: .TransactionMismatch { expected: 1u32, got: 2u32 } })
+    assert breaks_off_answer(.Ptp { err: .Transport { code: -1i32, message: "" } })
+    assert !breaks_off_answer(.Ptp { err: .Response { code: 0x2009u16, message: "" } })
+    assert !breaks_off_answer(.Ptp { err: .DeviceBusy }) && !breaks_off_answer(.Ptp { err: .Disconnected })
+}
+
+test "a backup scan goes down deep trees, takes cache folders along, and counts what it leaves out" {
+    let resp = demo.Responder.pixel_demo()
+    let sid = resp.storages[0].storage_id
+    let day = "20261201T080000"
+    let docs = on_phone(resp, "Documents").handle
+    for name in ["cache", "Thumbnails"] {
+        let h = resp.add_folder(sid, docs, name, day)
+        let _ = resp.add_doc(sid, h, "kept.txt", ptp.FMT_TEXT, day, "x")
+    }
+    let _ = resp.add_folder(sid, docs, ".thumbnails", day)
+    let _ = resp.add_doc(sid, docs, ".nomedia", ptp.FMT_TEXT, day, "x")
+    let _ = resp.add_folder(sid, ptp.HANDLE_ROOT, ".trash", day)
+    // Documents is the first level.
+    let h = docs
+    for level in 2..=70u64 {
+        h = resp.add_folder(sid, h, "d", day)
+        if level == 64u64 || level == 65u64 { let _ = resp.add_doc(sid, h, "level${level}.txt", ptp.FMT_TEXT, day, "x") }
+    }
+    let shared = std.sync.Shared.new_mutex(resp)
+    defer std.sync.Shared.release_mutex(move shared)
+    let cancel = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+
+    provide { std.sys.MemFs, demo.DemoPipe(shared.share()) } {
+        let sess = mtp.Session.open()?
+        let storages = sess.get_storages()?
+        let plan = scan_incremental_backup(mut sess, storages.view_of(), "A", "/mac/b", .AllUserFolders, Journal.empty(), cancel)
+        let found = [c.rel_path.clone() for c in plan.items]
+        assert found.contains("Documents/cache/kept.txt") && found.contains("Documents/Thumbnails/kept.txt")
+        assert found.any { p => p.ends_with("/level64.txt") } && !found.any { p => p.ends_with("/level65.txt") }
+        assert plan.skipped_errors == 1u64 && plan.skipped_hidden == 3u64
+    }
+}
+
+test "a backup writes its journal every 32 files and once at the end" {
+    let resp = demo.Responder.pixel_demo()
+    let docs = on_phone(resp, "Documents")
+    for i in 0..40u64 {
+        let _ = resp.add_doc(docs.storage_id, docs.handle, "note${i}.txt", ptp.FMT_TEXT, "20261201T080000", "note ${i}")
+    }
+    let items = [o.info.clone() for o in resp.objects if o.info.filename.starts_with("note")]
+    let shared = std.sync.Shared.new_mutex(resp)
+    defer std.sync.Shared.release_mutex(move shared)
+    let cancel = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let prog = std.sync.Shared.new_mutex(ProgressSnapshot {})
+    defer std.sync.Shared.release_mutex(move prog)
+
+    provide { std.sys.MemFs, demo.DemoPipe(shared.share()) } {
+        let sess = mtp.Session.open()?
+        let j = Journal.empty()
+        // How many files the saved journal knew of, each time that changed.
+        let seen: Vec<u64> = [0u64]
+        let r = run_incremental_backup(mut sess, "A", plan_for(items.view_of(), "/mac/b"), mut j, .Some("/mac/j.json"), cancel, prog) { mut _s =>
+            let n = Journal.load("/mac/j.json").sync_entries.len()
+            if n != seen[seen.len() - 1u64] { seen.push(n) }
+        }
+        assert r.copied_count == 40u64 && seen == [0u64, 32u64]
+        assert Journal.load("/mac/j.json").sync_entries.len() == 40u64
+    }
+}
+
+test "a journal that cannot be read is set aside, never overwritten" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mac")?
+        assert Journal.load("/mac/j.json") == Journal.empty()
+        assert std.sys.Fs.list("/mac")?.is_empty()
+
+        // Cut short, then not even text.
+        std.sys.Fs.write("/mac/j.json", std.bytes.of_str("{\"version\":1,\"entr"))?
+        assert Journal.load("/mac/j.json") == Journal.empty()
+        std.sys.Fs.write("/mac/j.json", [0xFFu8, 0xFEu8])?
+        assert Journal.load("/mac/j.json") == Journal.empty()
+        assert !std.sys.Fs.exists("/mac/j.json")?
+        assert std.sys.Fs.read_text("/mac/j.json.unreadable-1")? == "{\"version\":1,\"entr"
+        assert std.sys.Fs.read("/mac/j.json.unreadable-2")? == [0xFFu8, 0xFEu8]
+
+        // A good one stays where it is.
+        let j = Journal.empty()
+        j.set_pref(DevicePref { device_serial: "A", dest_dir: "/mac/a" })
+        j.save("/mac/j.json")?
+        assert Journal.load("/mac/j.json") == j && std.sys.Fs.exists("/mac/j.json")?
+    }
+}
+
+test "a photo edited on the phone after it was copied is not deleted, even at the same size" {
+    let resp = demo.Responder.pixel_demo()
+    let items: Vec<mtp.ObjectInfo> = [on_phone(resp, "PXL_20261229_091422.jpg"), on_phone(resp, "PXL_20261229_084110.jpg")]
+    let shared = std.sync.Shared.new_mutex(resp)
+    defer std.sync.Shared.release_mutex(move shared)
+    let cancel = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let prog = std.sync.Shared.new_mutex(ProgressSnapshot {})
+    defer std.sync.Shared.release_mutex(move prog)
+
+    provide { std.sys.MemFs, demo.DemoPipe(shared.share()) } {
+        let sess = mtp.Session.open()?
+        let j = Journal.empty()
+        let r = run_download_batch(mut sess, "A", items.view_of(), "/mac/out", false, .Rename, true, mut j, .None, cancel, prog, |mut _s| {})
+        assert r.verified.len() == 2u64 && r.verified[0].modified == "20261229T091422"
+
+        let edited = items[0].handle
+        shared.with_mutex { mut p =>
+            for i in 0..p.objects.len() {
+                if p.objects[i].info.handle == edited { p.objects[i].info.modified_date = "20261230T120000" }
+            }
+        }
+        assert verify_and_free_space(mut sess, r.verified.view_of()) == (1u64, 1u64)
+        assert sess.get_object_info(edited)?.filename == items[0].filename
+
+        // Without a time to compare, name and size decide.
+        let timeless = r.verified[0].clone()
+        timeless.modified = ""
+        assert verify_and_free_space(mut sess, [timeless]) == (1u64, 0u64)
     }
 }
 

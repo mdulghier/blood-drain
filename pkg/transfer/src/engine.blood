@@ -28,6 +28,8 @@ pub struct VerifiedOrigin {
     pub size: u64
     pub dest_path: str
     pub digest_hex: str
+    /// When the phone said the file was last written. Empty if it did not say.
+    pub modified: str = ""
 }
 
 /// Trust-first transfer receipt summarizing every completed or interrupted batch.
@@ -41,6 +43,9 @@ pub struct TransferReceipt {
     pub remaining_count: u64 = 0u64
     pub cancelled: bool = false
     pub disconnected: bool = false
+    /// A file broke off while the phone was sending it. Whatever is asked next would get the rest of
+    /// that file as its answer, so the connection has to be reset first.
+    pub needs_resync: bool = false
     pub total_bytes_copied: u64 = 0u64
     pub dest_dir: str = ""
     pub last_dest_path: str = ""
@@ -57,7 +62,8 @@ pub fn TransferReceipt.headline(r: TransferReceipt) -> str {
         return "Transfer stopped · ${r.copied_count} copied & verified · Nothing deleted"
     }
     if r.failed_count > 0u64 {
-        return "${r.copied_count} copied & verified · ${r.failed_count} need attention · Nothing deleted"
+        let rest = if r.remaining_count > 0u64 { " · ${r.remaining_count} not copied yet" } else { "" }
+        return "${r.copied_count} copied & verified · ${r.failed_count} need attention${rest} · Nothing deleted"
     }
     if r.copied_count == 0u64 && r.skipped_count > 0u64 {
         return "Everything up to date · ${r.skipped_count} already imported"
@@ -67,6 +73,15 @@ pub fn TransferReceipt.headline(r: TransferReceipt) -> str {
 
 priv fn is_cancelled(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     cancel.with { a => a.load(.Relaxed) }
+}
+
+/// Whether an object stream that failed with `err` leaves the phone in the middle of its answer. A
+/// refusal is a complete answer, and a phone that is gone sends nothing more.
+priv fn breaks_off_answer(err: TransferError) -> bool {
+    match err {
+        .Ptp { err: .Response { .. } } | .Ptp { err: .DeviceBusy } | .Ptp { err: .Disconnected } => false
+        _ => true
+    }
 }
 
 /// Opens a collision-safe exclusive sibling temporary file (`OpenHow.CreateNew`) so an existing
@@ -94,6 +109,7 @@ priv fn open_exclusive_temp(final_path: str) -> (str, std.os.Fd) needs { std.sys
 
 /// Streams a single MTP object into a unique exclusively-created `.blood-drain-*.part` temp file,
 /// verifies exact byte count + streaming checksum + flush/close, then atomically renames it.
+/// Sets `needs_resync` if it stopped while the phone was still sending.
 pub fn download_one_atomic(
     mut sess: mtp.Session,
     obj: mtp.ObjectInfo,
@@ -101,6 +117,7 @@ pub fn download_one_atomic(
     organize_by_date: bool,
     policy: ConflictPolicy,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut needs_resync: bool,
     on_chunk_bytes: (u64, u64) -> (),
 ) -> ItemOutcome needs { ptp.BulkPipe, std.sys.Fs } fails { TransferError } {
     if is_cancelled(cancel) {
@@ -159,6 +176,7 @@ pub fn download_one_atomic(
 
     match move stream_res {
         .Err(err) => {
+            needs_resync = breaks_off_answer(err)
             std.sys.Fs.close_quiet(move fd)
             let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
             if err is .Cancelled {
@@ -260,7 +278,7 @@ priv fn take_break(mut sess: mtp.Session, between: |mut mtp.Session| -> ()) { be
 
 /// Runs a batch transfer (selected files or full Drain), updating the persistent `Journal`
 /// as files are verified, so an abrupt USB disconnect loses next to no progress. `between` runs after
-/// each file and may use the phone.
+/// each file and may use the phone, except after a file that broke off: that ends the batch.
 pub fn run_download_batch(
     mut sess: mtp.Session,
     device_serial: str,
@@ -343,6 +361,7 @@ pub fn run_download_batch(
                 organize_by_date,
                 policy,
                 cancel,
+                mut receipt.needs_resync,
             ) { file_got, file_tot =>
                 progress.with_mutex { mut p =>
                     p.moved_bytes += file_got - p.file_bytes
@@ -356,7 +375,7 @@ pub fn run_download_batch(
             e => .Err(e)
         }
 
-        take_break(mut sess, between)
+        if !receipt.needs_resync { take_break(mut sess, between) }
         match move outcome {
             .Ok(.Copied { handle, filename, dest_path, bytes, digest_hex }) => {
                 done_bytes += obj.size
@@ -369,8 +388,9 @@ pub fn run_download_batch(
                     size: obj.size
                     dest_path: dest_path.clone()
                     digest_hex: digest_hex.clone()
+                    modified: object_time(obj)
                 })
-                                journal.record(JournalEntry {
+                journal.record(JournalEntry {
                     device_serial: device_serial.clone()
                     source_key: object_source_key(obj)
                     filename
@@ -382,7 +402,7 @@ pub fn run_download_batch(
                 // The whole file is rewritten each time, so not after every photo.
                 unsaved_files += 1u64
                 unsaved_bytes += bytes
-                if unsaved_files >= 32u64 || unsaved_bytes >= 512000000u64 {
+                if save_is_due(unsaved_files, unsaved_bytes) {
                     save_journal(journal, journal_path, mut receipt)
                     unsaved_files = 0u64
                     unsaved_bytes = 0u64
@@ -420,11 +440,20 @@ pub fn run_download_batch(
             .Err(err) => {
                 receipt.failed_count += 1u64
                 receipt.errors.push("${obj.filename}: ${err}")
+                if receipt.needs_resync {
+                    receipt.remaining_count = items.len() - i - 1u64
+                    break
+                }
             }
         }
     }
     if unsaved_files > 0u64 { save_journal(journal, journal_path, mut receipt) }
     receipt
+}
+
+/// Whether enough was copied since the journal was last written to write it again.
+priv fn save_is_due(unsaved_files: u64, unsaved_bytes: u64) -> bool {
+    unsaved_files >= 32u64 || unsaved_bytes >= 512000000u64
 }
 
 priv fn save_journal(journal: Journal, path: Option<str>, mut receipt: TransferReceipt) needs { std.sys.Fs } {
@@ -542,7 +571,8 @@ priv fn verify_local_file_digest(path: str, expected_size: u64, expected_hex: st
 
 /// Safely frees space on the Android device ONLY when:
 /// 1. The saved Mac copy is still a regular file with exact size AND matching re-hashed digest, AND
-/// 2. The phone object handle is non-reserved, non-folder, and still matches `(filename, size)`.
+/// 2. The phone object handle is non-reserved, non-folder, and still matches
+///    `(filename, size)` and, where the phone tells it, the modification time.
 /// Returns `(deleted_count, skipped_mismatch_count)`.
 pub fn verify_and_free_space(
     mut sess: mtp.Session,
@@ -572,6 +602,12 @@ pub fn verify_and_free_space(
             continue
         }
         if cur.is_folder() || cur.filename != item.filename || cur.size != item.size {
+            skipped += 1u64
+            continue
+        }
+        // Edited on the phone since it was copied, although its size stayed the same.
+        let cur_time = object_time(cur)
+        if !item.modified.is_empty() && !cur_time.is_empty() && cur_time != item.modified {
             skipped += 1u64
             continue
         }

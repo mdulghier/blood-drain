@@ -24,6 +24,8 @@ pub struct FaultConfig {
     pub busy_next_cmd: bool = false
     /// Simulate USB cable disconnect after delivering this many data-phase bytes (None = disabled).
     pub disconnect_after_bytes: Option<u64> = .None
+    /// Let a single read time out once this many bytes were sent, with the rest still to come.
+    pub timeout_after_bytes: Option<u64> = .None
 }
 
 /// Virtual file payload source: either concrete bytes or a deterministic lazy generator
@@ -837,6 +839,21 @@ priv fn push_prop_str(mut out: std.bytes.Bytes, h: u32, prop: u16, s: str) {
     ptp.write_ptp_string(mut out, s)
 }
 
+/// Counts bytes on their way to the Mac, and returns the fault that is due after them.
+priv fn fault_after(mut r: Responder, sent: u64) -> Option<ptp.PtpError> {
+    if r.faults.disconnect_after_bytes is .None && r.faults.timeout_after_bytes is .None { return .None }
+    r.data_bytes_sent += sent
+    if r.faults.disconnect_after_bytes is .Some(limit) && r.data_bytes_sent >= limit {
+        r.disconnected = true
+        return .Some(ptp.PtpError.Disconnected)
+    }
+    if r.faults.timeout_after_bytes is .Some(limit) && r.data_bytes_sent >= limit {
+        r.faults.timeout_after_bytes = .None
+        return .Some(ptp.PtpError.Timeout)
+    }
+    .None
+}
+
 priv fn handle_bulk_in(mut r: Responder, max_len: u64) -> Result<Vec<u8>, ptp.PtpError> {
     if r.disconnected { return .Err(ptp.PtpError.Disconnected) }
     if r.faults.stall_next_read {
@@ -853,13 +870,7 @@ priv fn handle_bulk_in(mut r: Responder, max_len: u64) -> Result<Vec<u8>, ptp.Pt
                 let next_ls = ls
                 next_ls.offset += take
                 r.lazy_stream = .Some(next_ls)
-                if r.faults.disconnect_after_bytes is .Some(limit) {
-                    r.data_bytes_sent += take
-                    if r.data_bytes_sent >= limit {
-                        r.disconnected = true
-                        return .Err(ptp.PtpError.Disconnected)
-                    }
-                }
+                if fault_after(mut r, take) is .Some(e) { return .Err(e) }
                 return .Ok(move chunk)
             }
             if ls.needs_zlp && !ls.zlp_sent {
@@ -882,26 +893,14 @@ priv fn handle_bulk_in(mut r: Responder, max_len: u64) -> Result<Vec<u8>, ptp.Pt
             r.tx_queue.clear()
             r.tx_head = 0u64
         }
-        if r.faults.disconnect_after_bytes is .Some(limit) {
-            r.data_bytes_sent += pkt.len()
-            if r.data_bytes_sent >= limit {
-                r.disconnected = true
-                return .Err(ptp.PtpError.Disconnected)
-            }
-        }
+        if fault_after(mut r, pkt.len()) is .Some(e) { return .Err(e) }
         return .Ok(move pkt)
     }
     // Slice front `max_len` bytes from head packet
     let head = pkt.view_of()[0u64..max_len].to_vec()
     let tail = pkt.view_of()[max_len .. pkt.len()].to_vec()
     r.tx_queue[r.tx_head] = move tail
-    if r.faults.disconnect_after_bytes is .Some(limit) {
-        r.data_bytes_sent += head.len()
-        if r.data_bytes_sent >= limit {
-            r.disconnected = true
-            return .Err(ptp.PtpError.Disconnected)
-        }
-    }
+    if fault_after(mut r, head.len()) is .Some(e) { return .Err(e) }
     .Ok(move head)
 }
 

@@ -64,10 +64,38 @@ test "full MTP session over binary DemoPipe: storages, folders, Unicode, 5GB 64-
     }
 }
 
-test "upload, mkdir, rename, delete, split headers, and GetObjectPropList fallback" {
+test "a folder lists the same whether the phone answers for all of it at once or file by file" {
+    let shared = std.sync.Shared.new(std.sync.Mutex.new(Responder.pixel_demo()))
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { DemoPipe(shared.share()) } {
+        let sess = mtp.Session.open()?
+        let sid = sess.get_storages()?[0].storage_id
+        let root = sess.list_children(sid, ptp.HANDLE_ROOT)?
+        let .Some(dcim) = root.find_index { o => o.filename == "DCIM" } else { assert false; return }
+        let camera = sess.list_children(sid, root[dcim].handle)?[0].handle
+
+        let batched = sess.list_children(sid, camera)?
+        // Only an answer for each single file carries the picture's width.
+        assert batched.len() == 10u64 && batched[0].image_width == 0u32 && !sess.quirks.prop_list_failed
+
+        shared.with_mutex { mut r => r.faults.disable_prop_list = true }
+        let single = sess.list_children(sid, camera)?
+        assert sess.quirks.prop_list_failed && single[0].image_width == 4032u32
+
+        assert single.len() == batched.len()
+        for i in 0..single.len() {
+            let (a, b) = (batched[i].clone(), single[i].clone())
+            assert a.handle == b.handle && a.storage_id == b.storage_id && a.parent == b.parent
+            assert a.filename == b.filename && a.format == b.format && a.size == b.size
+            assert a.modified_date == b.modified_date
+        }
+        sess.close()
+    }
+}
+
+test "upload, mkdir, rename, delete, and split headers" {
     let r = Responder.pixel_demo()
     r.faults.split_headers = true
-    r.faults.disable_prop_list = true
     let shared = std.sync.Shared.new(std.sync.Mutex.new(r))
     defer std.sync.Shared.release_mutex(move shared)
 

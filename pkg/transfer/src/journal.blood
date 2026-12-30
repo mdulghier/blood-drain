@@ -61,18 +61,29 @@ priv fn JournalEntry.is_for(e: JournalEntry, device_serial: str, obj: mtp.Object
 
 pub fn Journal.empty() -> Journal { Journal {} }
 
-/// Loads a journal from `path`, returning an empty journal if missing or unreadable.
+/// Loads a journal from `path`, or an empty one if there is none. A file that cannot be read is moved
+/// aside to `<path>.unreadable-<n>` first, because the next save would overwrite it.
 pub fn Journal.load(path: str) -> Journal needs { std.sys.Fs } {
-    let text = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        _ => return Journal.empty()
-    }
     try {
+        let text = std.sys.Fs.read_text(path)?
         std.json.decode<Journal>(text)?
     } catch {
-        _ => Journal.empty()
+        std.sys.IoError { kind: .NotFound, .. } => Journal.empty()
+        _ => {
+            set_aside(path)
+            Journal.empty()
+        }
     }
+}
+
+/// Never overwrites a file that was set aside earlier. If the folder does not allow the move, it does
+/// not allow `Journal.save` to replace the file either.
+priv fn set_aside(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        let n = 1u64
+        while std.sys.Fs.exists("${path}.unreadable-${n}")? { n += 1u64 }
+        std.sys.Fs.rename(path, "${path}.unreadable-${n}")?
+    } catch { _ => () }
 }
 
 /// Persists the journal atomically to `path` (creating parent directories if needed).

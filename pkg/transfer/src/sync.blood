@@ -5,6 +5,14 @@
 /// files verified by local file stat + persistent sync manifest, and writing new/updated files
 /// atomically through exclusive `.part` temporary files + streaming checksums.
 /// Non-destructive by design: never deletes existing Mac backup files or phone originals.
+///
+/// What a scan leaves out:
+/// - At the top of a storage: `Android`, `LOST.DIR`, `Alarms`, `Notifications` and `Ringtones`. With
+///   `MediaOnly`, everything there but DCIM, Pictures, Movies, Trips and Recordings.
+/// - Files and folders whose name starts with a dot, such as `.thumbnails`. `skipped_hidden` counts
+///   them, a folder as one whatever is in it.
+/// - Folders the phone does not list, folders more than 64 levels deep, and entries without a name.
+///   `skipped_errors` counts them.
 namespace transfer
 
 /// Scope of Android folders included in an incremental backup.
@@ -55,6 +63,8 @@ pub struct SyncPlan {
     pub total_copy_bytes: u64 = 0u64
     pub scanned_folders: u64 = 0u64
     pub skipped_errors: u64 = 0u64
+    /// Files and folders left out because their name starts with a dot.
+    pub skipped_hidden: u64 = 0u64
     pub items: Vec<SyncCandidate> = []
 }
 
@@ -121,7 +131,10 @@ priv fn classify_sync_file(
     (false, false)
 }
 
-/// Recursively walks `(storage_id, folder_handle)` up to `max_depth` with cycle protection,
+/// Deeper than any real folder tree. `visited` already stops cycles, so this only guards the stack.
+priv const MAX_DEPTH: u64 = 64u64
+
+/// Recursively walks `(storage_id, folder_handle)` up to `MAX_DEPTH` with cycle protection,
 /// appending new/updated files to `plan`.
 priv fn walk_sync_folder(
     mut sess: mtp.Session,
@@ -137,8 +150,11 @@ priv fn walk_sync_folder(
     mut visited: Set<u32>,
     mut plan: SyncPlan,
 ) needs { ptp.BulkPipe, std.sys.Fs } {
-    if depth > 8u64 || is_cancelled(cancel) { return }
-    if visited.contains(folder_handle) { return }
+    if is_cancelled(cancel) || visited.contains(folder_handle) { return }
+    if depth > MAX_DEPTH {
+        plan.skipped_errors += 1u64
+        return
+    }
     let _ = visited.insert(folder_handle)
     plan.scanned_folders += 1u64
 
@@ -155,13 +171,18 @@ priv fn walk_sync_folder(
     for i in 0..children.len() {
         if is_cancelled(cancel) { return }
         let ch = children[i]
-        if ch.filename.is_empty() || ch.filename.starts_with(".") { continue }
+        if ch.filename.is_empty() {
+            plan.skipped_errors += 1u64
+            continue
+        }
+        if ch.filename.starts_with(".") {
+            plan.skipped_hidden += 1u64
+            continue
+        }
         let safe_name = sanitize_filename(ch.filename)
         let rel = if rel_prefix.is_empty() { safe_name } else { std.path.join(rel_prefix, safe_name) }
 
         if ch.is_folder() {
-            let low = std.text.ascii_lower_str(ch.filename)
-            if low == ".thumbnails" || low == "thumbnails" || low == "cache" { continue }
             walk_sync_folder(
                 mut sess,
                 storage_id,
@@ -240,6 +261,10 @@ pub fn scan_incremental_backup(
         for i in 0..top.len() {
             if is_cancelled(cancel) { break }
             let entry = top[i]
+            if scope == .AllUserFolders && entry.filename.starts_with(".") {
+                plan.skipped_hidden += 1u64
+                continue
+            }
             if entry.is_folder() {
                 if should_skip_top_folder(entry.filename, scope) { continue }
                 let safe_dir = sanitize_filename(entry.filename)
@@ -258,7 +283,7 @@ pub fn scan_incremental_backup(
                     mut visited,
                     mut plan,
                 )
-            } else if scope == .AllUserFolders && !entry.filename.starts_with(".") {
+            } else if scope == .AllUserFolders {
                 let safe_name = sanitize_filename(entry.filename)
                 let rel = if base_prefix.is_empty() { safe_name } else { std.path.join(base_prefix, safe_name) }
                 let (needs_copy, is_update) = classify_sync_file(serial, backup_dir, rel, entry, journal)
@@ -283,11 +308,13 @@ pub fn scan_incremental_backup(
 
 /// Streams a single MTP file directly to `final_path` via an exclusive `.blood-drain-*.part`
 /// temporary file, verifies exact byte count + digest + sync + close, then atomically renames.
+/// Sets `needs_resync` if it stopped while the phone was still sending.
 priv fn download_to_exact_path(
     mut sess: mtp.Session,
     obj: mtp.ObjectInfo,
     final_path: str,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut needs_resync: bool,
     on_chunk_bytes: (u64, u64) -> (),
 ) -> Option<(u64, str)> needs { ptp.BulkPipe, std.sys.Fs } fails { TransferError } {
     if is_cancelled(cancel) { return .None }
@@ -332,6 +359,7 @@ priv fn download_to_exact_path(
 
     match move stream_res {
         .Err(err) => {
+            needs_resync = breaks_off_answer(err)
             std.sys.Fs.close_quiet(move fd)
             let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
             if err is .Cancelled { return .None }
@@ -381,7 +409,8 @@ priv fn download_to_exact_path(
 
 /// Executes an incremental backup plan: copies only new and modified files into their exact
 /// mirrored folder paths under `plan.backup_dir`, verifies every file atomically, and updates
-/// the persistent sync manifest in `journal`.
+/// the persistent sync manifest in `journal`. Like `run_download_batch`, it ends at a file that
+/// broke off, and `between` does not run after that one.
 pub fn run_incremental_backup(
     mut sess: mtp.Session,
     device_serial: str,
@@ -414,6 +443,8 @@ pub fn run_incremental_backup(
     }
 
     let done_bytes: u64 = 0u64
+    let unsaved_files = 0u64
+    let unsaved_bytes = 0u64
 
     for i in 0..total_files {
         let cand = plan.items[i]
@@ -435,7 +466,7 @@ pub fn run_incremental_backup(
         let final_path = std.path.join(plan.backup_dir, cand.rel_path)
         let base_bytes = done_bytes
         let step_res: Result<Option<(u64, str)>, TransferError> = try {
-            .Ok(download_to_exact_path(mut sess, obj, final_path, cancel) { got, tot =>
+            .Ok(download_to_exact_path(mut sess, obj, final_path, cancel, mut receipt.needs_resync) { got, tot =>
                 progress.with_mutex { mut p =>
                     p.moved_bytes += got - p.file_bytes
                     p.file_bytes = got
@@ -447,7 +478,7 @@ pub fn run_incremental_backup(
             e => .Err(e)
         }
 
-        take_break(mut sess, between)
+        if !receipt.needs_resync { take_break(mut sess, between) }
         match move step_res {
             .Ok(.Some((bytes, digest_hex))) => {
                 receipt.copied_count += 1u64
@@ -462,12 +493,12 @@ pub fn run_incremental_backup(
                     modified: obj_timestamp(obj)
                     digest_hex
                 })
-                if journal_path is .Some(jp) {
-                    let _ = try { journal.save(jp)? } catch {
-                        e => {
-                            receipt.errors.push("Sync manifest save failed: ${e}")
-                        }
-                    }
+                unsaved_files += 1u64
+                unsaved_bytes += bytes
+                if save_is_due(unsaved_files, unsaved_bytes) {
+                    save_journal(journal, journal_path, mut receipt)
+                    unsaved_files = 0u64
+                    unsaved_bytes = 0u64
                 }
             }
             .Ok(.None) => {
@@ -489,9 +520,14 @@ pub fn run_incremental_backup(
                 receipt.failed_count += 1u64
                 receipt.errors.push("${cand.rel_path}: ${err}")
                 done_bytes += obj.size
+                if receipt.needs_resync {
+                    receipt.remaining_count = total_files - i - 1u64
+                    break
+                }
             }
         }
     }
+    if unsaved_files > 0u64 { save_journal(journal, journal_path, mut receipt) }
 
     progress.with_mutex { mut p =>
         p.active = false
