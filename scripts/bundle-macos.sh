@@ -67,30 +67,24 @@ for lic in /opt/homebrew/opt/libusb/COPYING /usr/local/opt/libusb/COPYING; do
   fi
 done
 
-# Build AppIcon.icns from assets/AppIcon-1024.png (generating it via render-icon.swift if absent)
-ICON_SRC="$ROOT_DIR/assets/AppIcon-1024.png"
-if [[ ! -f "$ICON_SRC" && -f "$ROOT_DIR/scripts/render-icon.swift" ]]; then
-  echo "==> Rendering 1024x1024 Liquid Glass AppIcon..."
-  /usr/bin/swift "$ROOT_DIR/scripts/render-icon.swift" "$ICON_SRC"
+# Assets.car holds the icon in every macOS 26 appearance, AppIcon.icns is for older versions. The
+# source opens in Icon Composer.
+echo "==> Compiling the app icon..."
+if ! xcrun --find actool >/dev/null 2>&1; then
+  echo "error: the app icon needs Xcode 26 or later, selected with xcode-select" >&2
+  exit 1
 fi
-if [[ -f "$ICON_SRC" ]]; then
-  echo "==> Generating AppIcon.icns..."
-  TMP_ICONSET="$(mktemp -d)/AppIcon.iconset"
-  mkdir -p "$TMP_ICONSET"
-  MASTER="$ICON_SRC"
-  sips -z 16 16     "$MASTER" --out "$TMP_ICONSET/icon_16x16.png"      >/dev/null
-  sips -z 32 32     "$MASTER" --out "$TMP_ICONSET/icon_16x16@2x.png"   >/dev/null
-  sips -z 32 32     "$MASTER" --out "$TMP_ICONSET/icon_32x32.png"      >/dev/null
-  sips -z 64 64     "$MASTER" --out "$TMP_ICONSET/icon_32x32@2x.png"   >/dev/null
-  sips -z 128 128   "$MASTER" --out "$TMP_ICONSET/icon_128x128.png"    >/dev/null
-  sips -z 256 256   "$MASTER" --out "$TMP_ICONSET/icon_128x128@2x.png" >/dev/null
-  sips -z 256 256   "$MASTER" --out "$TMP_ICONSET/icon_256x256.png"    >/dev/null
-  sips -z 512 512   "$MASTER" --out "$TMP_ICONSET/icon_256x256@2x.png" >/dev/null
-  sips -z 512 512   "$MASTER" --out "$TMP_ICONSET/icon_512x512.png"    >/dev/null
-  cp "$MASTER"                      "$TMP_ICONSET/icon_512x512@2x.png"
-  iconutil -c icns "$TMP_ICONSET" -o "$RESOURCES_DIR/AppIcon.icns"
-  rm -rf "$(dirname "$TMP_ICONSET")"
-fi
+ICON_LOG="$(mktemp)"
+xcrun actool "$ROOT_DIR/assets/AppIcon.icon" --compile "$RESOURCES_DIR" --app-icon AppIcon \
+  --output-partial-info-plist "$ICON_LOG.plist" --platform macosx --target-device mac \
+  --minimum-deployment-target 15.0 --errors --warnings > "$ICON_LOG" || { cat "$ICON_LOG" >&2; exit 1; }
+rm -f "$ICON_LOG" "$ICON_LOG.plist"
+for file in Assets.car AppIcon.icns; do
+  if [[ ! -s "$RESOURCES_DIR/$file" ]]; then
+    echo "error: actool did not write $file" >&2
+    exit 1
+  fi
+done
 
 echo "==> Writing Info.plist & PkgInfo..."
 printf 'APPL????' > "$CONTENTS/PkgInfo"
@@ -108,6 +102,8 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>CFBundleExecutable</key>
     <string>${EXEC_NAME}</string>
     <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
