@@ -42,6 +42,7 @@ priv fn shortcuts(s: AppState, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'a' }, cmd, .SelectAll)
     v.key(.Char { ch: 'b' }, cmd, .OpenBackupModal)
     v.key(.Char { ch: 'd' }, cmd, .OpenDrainModal)
+    v.key(.Char { ch: ',' }, cmd, .OpenSettings)
     v.key(.Char { ch: 'f' }, cmd, .FocusSearch)
     v.key(.Char { ch: 'q' }, cmd, .Quit)
     v.key(.Char { ch: 'r' }, cmd, .Refresh)
@@ -99,6 +100,7 @@ priv fn draw_sidebar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             nav_row(mut v, "update", "arrow.triangle.2.circlepath.circle", "Restart to update", "", false, false, s.glass, p, .RestartToUpdate)
             v.describe_label("Restart to update to version ${version}")
         }
+        nav_row(mut v, "settings", "gearshape", "Settings", "", s.modal == .Settings, false, s.glass, p, .OpenSettings)
     }
 }
 
@@ -320,7 +322,7 @@ priv fn draw_menu(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let (x, y, tall): (f32, f32, f32) = match s.menu {
         .File { x, y, .. } => (x, y, 190.0)
         .Sort { x, y } => (x, y, 124.0)
-        .Device { x, y } => (x, y, 170.0)
+        .Device { x, y } => (x, y, 198.0)
         .None => (0.0, 0.0, 0.0)
     }
     let layer = v.style(ui.Style { overlay: true, blocks_input: true })
@@ -352,6 +354,7 @@ priv fn draw_menu(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         }
                         menu_rule(mut v, "rule", p)
                         menu_item(mut v, "theme", if p.dark { "sun.max" } else { "moon" }, if p.dark { "Light appearance" } else { "Dark appearance" }, "⇧⌘L", false, p, .ToggleTheme)
+                        menu_item(mut v, "settings", "gearshape", "Settings…", "⌘,", false, p, .OpenSettings)
                         menu_item(mut v, "eject", "eject", "Eject", "", false, p, .DisconnectDevice)
                     }
                     .None => {}

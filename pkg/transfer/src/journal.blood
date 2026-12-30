@@ -22,6 +22,7 @@ pub struct DevicePref {
     pub organize_by_date: bool = true
     pub backup_dir: str = ""
     pub backup_scope: str = "all"
+    pub conflict_policy: str = "rename"
 }
 
 @derive(std.Json, Eq, Show)

@@ -1,0 +1,109 @@
+/// The Settings sheet: everything that can be set, in one place. The Drain and backup sheets show
+/// their own settings again, where they matter.
+namespace blood_drain
+
+priv const SETTINGS_W: f32 = 540.0
+priv const SETTINGS_PAD: f32 = 24.0
+priv const SECTION_HEAD_H: f32 = 42.0
+priv const SECTION_GAP: f32 = 16.0
+/// A `setting_row` and the line above it.
+priv const SETTING_H: f32 = 55.0
+priv const LIST_TOP: f32 = 6.0
+/// What the sheet needs around its list: padding, title, button, and some air to the window's edge.
+/// In the smallest window this cuts through the last heading, which shows that there is more.
+priv const SETTINGS_REST: f32 = 170.0
+
+priv fn settings_sheet(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let phone = s.conn is .Connected { .. }
+    let general_rows: f32 = if s.update == .Off { 1.0 } else { 2.0 }
+    let tall = LIST_TOP + SECTION_HEAD_H + SETTING_H * general_rows
+    if phone { tall += (SECTION_HEAD_H + SECTION_GAP) * 2.0 + SETTING_H * 5.0 }
+    let room = std.num.max<f32>(v.height() - SETTINGS_REST, 160.0)
+    sheet(mut v, SETTINGS_W, SETTINGS_PAD, p, .CloseModal) { mut v =>
+        sheet_text(mut v, "Settings", if phone { "Drain and backup settings are remembered for each phone." } else { "Plug in a phone to set where its files go. That is remembered for each phone." }, p)
+        v.scroll("list", ui.Box { w: .Fill, h: .Fixed { pt: std.num.min<f32>(tall, room) } }) { mut v =>
+            v.col("sections", ui.Box { w: .Fill, h: .Hug, gap: SECTION_GAP, pad: ui.Insets { top: LIST_TOP } }) { mut v =>
+                if phone {
+                    settings_section(mut v, "drain", "Drain", "Copies files that were not drained before.", p) { mut v => drain_settings(s, p, mut v) }
+                    settings_section(mut v, "backup", "Folder backup", "Keeps its own copy of the phone’s folders, separate from Drain.", p) { mut v => backup_settings(s, p, mut v) }
+                }
+                settings_section(mut v, "general", "General", "The same for every phone.", p) { mut v => general_settings(s, p, mut v) }
+            }
+        }
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+            v.key(.Enter, ui.Mods {}, .CloseModal)
+            push_button(mut v, "done", "Done", "", ["⏎"], .Strong, p, p.raised, .CloseModal)
+        }
+    }
+}
+
+priv fn settings_section(mut v: ui.View<Msg>, key: str, title: str, detail: str, p: Palette, rows: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.col("head", ui.Box { w: .Fill, h: .Fixed { pt: SECTION_HEAD_H }, gap: 1.0 }) { mut v =>
+            let name = ink(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
+            let about = ink(mut v, 12.0, ui.FACE_REGULAR, p.text3)
+            v.text("title", title, name)
+            v.describe_heading()
+            v.text_box("detail", detail, .Fill, .Fixed { pt: 16.0 }, about)
+        }
+        rows(mut v)
+    }
+}
+
+/// Also shown while a Drain is reviewed.
+priv fn drain_folder_settings(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    hairline(mut v, "rule_a", p, p.raised)
+    setting_row(mut v, "dest", "Save to", short_mac_path(s.dest_dir), p) { mut v =>
+        push_button(mut v, "change", "Change…", "", [], .Quiet, p, p.raised, .PickDestFolder)
+    }
+    hairline(mut v, "rule_b", p, p.raised)
+    setting_row(mut v, "dates", "Sort into folders by month", if s.organize_by_date { "2026/12/…" } else { "All in one folder" }, p) { mut v =>
+        toggle(mut v, "switch", "Sort into folders by month", s.organize_by_date, p, p.raised, .ToggleOrganizeByDate)
+    }
+}
+
+priv fn drain_settings(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    drain_folder_settings(s, p, mut v)
+    hairline(mut v, "rule_c", p, p.raised)
+    let policies: [transfer.ConflictPolicy; 3] = [.Rename, .Skip, .Overwrite]
+    let (at, now) = match s.conflict_policy {
+        .Rename => (0u64, "The new copy gets a number")
+        .Skip => (1u64, "The file is not copied")
+        .Overwrite => (2u64, "The file on the Mac is replaced")
+    }
+    setting_row(mut v, "taken", "When a name is taken", now, p) { mut v =>
+        choice(mut v, "policy", ["Keep both", "Skip", "Replace"], at, 78.0, p, p.raised) { i => .SetConflictPolicy { policy: policies[i] } }
+    }
+}
+
+/// Also shown in the backup sheet.
+priv fn backup_settings(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    hairline(mut v, "rule_a", p, p.raised)
+    setting_row(mut v, "dest", "Back up to", short_mac_path(s.backup_dir), p) { mut v =>
+        icon_button(mut v, "finder", "Show backup in Finder", "arrow.up.forward.square", false, p, p.raised, .RevealBackupInFinder)
+        push_button(mut v, "change", "Change…", "", [], .Quiet, p, p.raised, .PickBackupFolder)
+    }
+    hairline(mut v, "rule_b", p, p.raised)
+    setting_row(mut v, "scope", "Photos and videos only", if s.backup_scope == .MediaOnly { "Other folders are left out" } else { "Every folder is included" }, p) { mut v =>
+        toggle(mut v, "switch", "Photos and videos only", s.backup_scope == .MediaOnly, p, p.raised, .SetBackupScope { scope: if s.backup_scope == .MediaOnly { .AllUserFolders } else { .MediaOnly } })
+    }
+}
+
+priv fn general_settings(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    hairline(mut v, "rule_a", p, p.raised)
+    setting_row(mut v, "appearance", "Appearance", "⇧⌘L switches between them", p) { mut v =>
+        choice(mut v, "theme", ["Light", "Dark"], if s.dark { 1u64 } else { 0u64 }, 78.0, p, p.raised) { _ => .ToggleTheme }
+    }
+    if s.update == .Off { return }
+    hairline(mut v, "rule_b", p, p.raised)
+    let now = match s.update {
+        .Checking => "Checking…"
+        .Downloading { version } => "Downloading version ${version}"
+        .Ready { version } => "Version ${version} is installed when you quit"
+        .Idle | .Off => "Installed on their own when you quit"
+    }
+    setting_row(mut v, "updates", "Updates", now, p) { mut v =>
+        if s.update == .Idle { push_button(mut v, "check", "Check now", "", [], .Quiet, p, p.raised, .CheckForUpdates) }
+        if s.update is .Ready { .. } && !s.progress.active { push_button(mut v, "restart", "Restart", "", [], .Quiet, p, p.raised, .RestartToUpdate) }
+    }
+}

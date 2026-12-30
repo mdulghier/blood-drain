@@ -32,6 +32,7 @@ priv fn draw_sheets(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         .None => {}
         .DrainReview => sheet(mut v, 640.0, 0.0, p, .CloseModal) { mut v => drain_sheet(s, p, mut v) }
         .BackupSync => sheet(mut v, 500.0, 24.0, p, .CloseModal) { mut v => backup_sheet(s, p, mut v) }
+        .Settings => settings_sheet(s, p, mut v)
         .FreeSpaceConfirm => {
             let (count, bytes) = match s.receipt { .Some(r) => (r.verified.len(), r.total_bytes_copied), .None => (0u64, 0u64) }
             sheet(mut v, 400.0, 22.0, p, .CloseModal) { mut v =>
@@ -158,8 +159,8 @@ priv fn drain_review(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         }
         return
     }
-    let skipped = if plan.skipped_imported > 0u64 { " ${plan.skipped_imported} more already on your Mac." } else { "" }
-    drain_title(mut v, device_name(s), plural(n, "new file"), "${transfer.format_bytes(plan.total_bytes)}, ${transfer.format_eta(plan.total_bytes / TYPICAL_BPS)}.${skipped}", p)
+    let skipped = if plan.skipped_imported > 0u64 { " ${plan.skipped_imported} drained before." } else { "" }
+    drain_title(mut v, device_name(s), "${plural(n, "file")} to drain", "${transfer.format_bytes(plan.total_bytes)}, ${transfer.format_eta(plan.total_bytes / TYPICAL_BPS)}.${skipped}", p)
     v.spacer("a", .Fill, .Fixed { pt: 20.0 })
 
     let names: [str; 4] = ["Photos", "Videos", "Screenshots", "Downloads"]
@@ -187,14 +188,7 @@ priv fn drain_review(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         }
     }
     v.spacer("b", .Fill, .Fixed { pt: 18.0 })
-    hairline(mut v, "rule_a", p, p.raised)
-    setting_row(mut v, "dest", "Save to", short_mac_path(s.dest_dir), p) { mut v =>
-        push_button(mut v, "change", "Change…", "", [], .Quiet, p, p.raised, .PickDestFolder)
-    }
-    hairline(mut v, "rule_b", p, p.raised)
-    setting_row(mut v, "dates", "Sort into folders by month", if s.organize_by_date { "2026/12/…" } else { "All in one folder" }, p) { mut v =>
-        toggle(mut v, "switch", "Sort into folders by month", s.organize_by_date, p, p.raised, .ToggleOrganizeByDate)
-    }
+    drain_folder_settings(s, p, mut v)
     v.space()
     v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
         let note = ink(mut v, 12.0, ui.FACE_REGULAR, p.text3)
@@ -295,7 +289,7 @@ priv fn drain_done(s: AppState, r: transfer.TransferReceipt, p: Palette, mut v: 
 priv fn backup_sheet(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let pending = match s.sync_plan { .Some(plan) => plan.pending_count(), .None => 0u64 }
     let (big, detail) = if s.sync_scanning {
-        ("Checking for changes…", "Comparing the phone’s folders with the backup on your Mac.")
+        ("Checking for changes…", "Comparing the phone’s folders with the backup.")
     } else if s.sync_plan is .Some(plan) {
         if pending > 0u64 {
             ("${plural(pending, "file")} to back up", "${plan.new_files} new and ${plan.updated_files} changed, ${transfer.format_bytes(plan.total_copy_bytes)}, ${transfer.format_eta(plan.total_copy_bytes / TYPICAL_BPS)}. ${plan.unchanged_count} already match.")
@@ -303,26 +297,16 @@ priv fn backup_sheet(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             ("Backup is up to date", "${plural(plan.unchanged_count, "file")} match, ${transfer.format_bytes(plan.unchanged_bytes)}.")
         }
     } else {
-        ("Back up the phone’s folders", "Keeps a copy of the phone’s folders on your Mac and only copies what changed.")
+        ("Back up the phone’s folders", "Keeps a copy of the phone’s folders and only copies what changed.")
     }
     v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
         drain_title(mut v, "Folder backup", big, detail, p)
         if s.sync_scanning { ui.kit.spinner(mut v, "spin", 16.0, p.text3) }
     }
-    v.col("settings", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        hairline(mut v, "rule_a", p, p.raised)
-        setting_row(mut v, "dest", "Back up to", short_mac_path(s.backup_dir), p) { mut v =>
-            icon_button(mut v, "finder", "Show backup in Finder", "arrow.up.forward.square", false, p, p.raised, .RevealBackupInFinder)
-            push_button(mut v, "change", "Change…", "", [], .Quiet, p, p.raised, .PickBackupFolder)
-        }
-        hairline(mut v, "rule_b", p, p.raised)
-        setting_row(mut v, "scope", "Photos and videos only", if s.backup_scope == .MediaOnly { "Other folders are left out" } else { "Every folder is included" }, p) { mut v =>
-            toggle(mut v, "switch", "Photos and videos only", s.backup_scope == .MediaOnly, p, p.raised, .SetBackupScope { scope: if s.backup_scope == .MediaOnly { .AllUserFolders } else { .MediaOnly } })
-        }
-    }
+    v.col("settings", ui.Box { w: .Fill, h: .Hug }) { mut v => backup_settings(s, p, mut v) }
     v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
         let note = ink(mut v, 12.0, ui.FACE_REGULAR, p.text3)
-        v.text_box("note", "Never deletes anything.", .Fill, .Hug, note)
+        v.text_box("note", "Separate from Drain. Deletes nothing.", .Fill, .Hug, note)
         if !s.sync_scanning { push_button(mut v, "rescan", "Check again", "", [], .Ghost, p, p.raised, .RescanBackup) }
         if pending > 0u64 && !s.sync_scanning && !s.progress.active {
             v.key(.Enter, ui.Mods {}, .StartBackup)

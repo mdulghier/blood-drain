@@ -63,16 +63,20 @@ priv fn draw_next_step(s: AppState, p: Palette, surface: ui.Color, docked: bool,
     }
 
     let plan = s.drain_plan
-    if s.catalog.is_empty() && s.loading {
+    // The backup sheet has its own folder and its own count. Showing the Drain's under it mixes them up.
+    let backing_up = s.modal == .BackupSync
+    if backing_up {
+        v.space()
+    } else if s.catalog.is_empty() && s.loading {
         bar_text(mut v, "Reading files…", "", p)
     } else if plan.items.is_empty() {
         symbol(mut v, "done", "checkmark.circle.fill", 14.0, p.ok)
         bar_text(mut v, "Up to date", "", p)
     } else {
-        bar_text(mut v, plural(plan.total_new(), "new file"), "${transfer.format_bytes(plan.total_bytes)} to ${short_mac_path(s.dest_dir)}", p)
+        bar_text(mut v, "${plural(plan.total_new(), "file")} not drained yet", "${transfer.format_bytes(plan.total_bytes)} to ${short_mac_path(s.dest_dir)}", p)
     }
     push_button(mut v, "actions", "Actions", "", ["⌘", "K"], .Ghost, p, surface, .OpenPalette)
-    if !plan.items.is_empty() {
+    if !plan.items.is_empty() && !backing_up {
         push_button(mut v, "drain", "Drain", "", ["⏎"], .Flow, p, surface, .OpenDrainModal)
     }
 }

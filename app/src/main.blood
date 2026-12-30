@@ -18,6 +18,23 @@ priv fn default_paths() -> (str, str, str, str) needs { std.sys.Env } {
     (dest, backup, journal, cache)
 }
 
+/// Kept apart from the journal, because the window needs it before the worker has read that.
+priv fn appearance_path() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".local/share/blood-drain/appearance")
+}
+
+/// Dark, unless light was chosen.
+pub fn load_appearance(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)?.trim() != "light" } catch { _ => true }
+}
+
+pub fn save_appearance(path: str, dark: bool) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(if dark { "dark" } else { "light" }).view_of())?
+    } catch { _ => () }
+}
+
 /// Application executable entry (`blood build blood_drain.main -o blood-drain`).
 pub fn main() -> u8 {
     provide { std.Unsafe } {
@@ -65,7 +82,7 @@ priv fn run_cli() -> u8 needs {
             return run_usb_probe()
         } else if a == "--help" || a == "-h" {
             let _ = try {
-                std.sys.Stdio.write_out(std.bytes.of_str("Blood Drain — Pure-Blood macOS Android USB (MTP) File Transfer\n\nUsage:\n  blood-drain [--demo]\n  blood-drain --headless-render OUT.png [--screen NAME] [--size WxH] [--light] [--1x]\n\nScreens: home opening reading charging busy grid new list browse inspector multi menu sort device palette find drain draining drained\n         backup transfer receipt unplugged delete rename faults empty loading waiting preview preview-video\n         update home-update\n").view_of())?
+                std.sys.Stdio.write_out(std.bytes.of_str("Blood Drain — Pure-Blood macOS Android USB (MTP) File Transfer\n\nUsage:\n  blood-drain [--demo]\n  blood-drain --headless-render OUT.png [--screen NAME] [--size WxH] [--light] [--1x]\n\nScreens: home opening reading charging busy grid new list browse inspector multi menu sort device palette find drain draining drained\n         backup transfer receipt unplugged settings delete rename faults empty loading waiting preview preview-video\n         update home-update home-settings\n").view_of())?
             } catch { _ => () }
             return 0u8
         }
@@ -267,6 +284,7 @@ priv fn run_desktop_app(auto_demo: bool) -> u8 needs {
     let helpers = Helpers.start(worker)
 
     let state = AppState {
+        dark: load_appearance(appearance_path())
         dest_dir: default_dest
         backup_dir: default_backup
         cache_dir
@@ -733,7 +751,7 @@ priv fn execute_actions(
     mut usb_inflight: bool,
     mut retry: OpenRetry,
     mut opened_dev: u64,
-) needs { ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Random, usb.LibUsb, media.Native, media.Video, std.Unsafe } {
+) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, usb.LibUsb, media.Native, media.Video, std.Unsafe } {
     for act in move actions {
         match move act {
             .ScanUsb => {
@@ -776,7 +794,7 @@ priv fn execute_actions(
             .PickDestFolder => {
                 let picked: Option<Vec<str>> = try {
                     ui.desktop.open_files(ui.desktop.OpenFileOptions {
-                        title: .Some("Choose Mac Destination Folder")
+                        title: .Some("Choose where Drain saves files")
                         prompt: .Some("Select Folder")
                         directory: if s.dest_dir.is_empty() { .None } else { .Some(s.dest_dir.clone()) }
                         can_choose_files: false
@@ -788,22 +806,14 @@ priv fn execute_actions(
                 }
                 if move picked is .Some(paths) && !paths.is_empty() {
                     s.dest_dir = paths[0].clone()
-                    if s.conn is .Connected { serial, .. } {
-                        tell_worker(mut s, worker, .SavePrefs {
-                            serial: serial.clone()
-                            dest_dir: s.dest_dir.clone()
-                            organize_by_date: s.organize_by_date
-                            backup_dir: s.backup_dir.clone()
-                            backup_scope: s.backup_scope.key()
-                        })
-                    }
-                    let _ = s.toasts.push(.Info, "Destination updated", short_mac_path(s.dest_dir), 3000u32, true)
+                    queue_save_prefs(mut s)
+                    let _ = s.toasts.push(.Info, "Drain folder changed", short_mac_path(s.dest_dir), 3000u32, true)
                 }
             }
             .PickBackupFolder => {
                 let picked: Option<Vec<str>> = try {
                     ui.desktop.open_files(ui.desktop.OpenFileOptions {
-                        title: .Some("Choose Incremental Backup Folder on Mac")
+                        title: .Some("Choose where Folder backup keeps its copy")
                         prompt: .Some("Select Backup Folder")
                         directory: if s.backup_dir.is_empty() { .None } else { .Some(s.backup_dir.clone()) }
                         can_choose_files: false
@@ -816,14 +826,8 @@ priv fn execute_actions(
                 if move picked is .Some(paths) && !paths.is_empty() {
                     s.backup_dir = paths[0].clone()
                     s.sync_plan = .None
-                    if s.conn is .Connected { serial, .. } {
-                        tell_worker(mut s, worker, .SavePrefs {
-                            serial: serial.clone()
-                            dest_dir: s.dest_dir.clone()
-                            organize_by_date: s.organize_by_date
-                            backup_dir: s.backup_dir.clone()
-                            backup_scope: s.backup_scope.key()
-                        })
+                    queue_save_prefs(mut s)
+                    if s.conn is .Connected { .. } {
                         s.sync_scanning = true
                         worker.cancel.with { a => a.store(false, .Relaxed) }
                         tell_worker(mut s, worker, .ScanBackup {
@@ -831,7 +835,7 @@ priv fn execute_actions(
                             scope: s.backup_scope
                         })
                     }
-                    let _ = s.toasts.push(.Info, "Backup folder updated", short_mac_path(s.backup_dir), 3000u32, true)
+                    let _ = s.toasts.push(.Info, "Backup folder changed", short_mac_path(s.backup_dir), 3000u32, true)
                 }
             }
             .ScanBackup { backup_dir, scope } => {
@@ -890,9 +894,10 @@ priv fn execute_actions(
             .UpdateDemoFaults { disconnect_mid, split_headers, no_prop_list } => {
                 tell_worker(mut s, worker, .SetDemoFaults { disconnect_mid, split_headers, no_prop_list })
             }
-            .SavePrefs { serial, dest_dir, organize_by_date, backup_dir, backup_scope } => {
-                tell_worker(mut s, worker, .SavePrefs { serial, dest_dir, organize_by_date, backup_dir, backup_scope })
+            .SavePrefs { serial, dest_dir, organize_by_date, backup_dir, backup_scope, conflict_policy } => {
+                tell_worker(mut s, worker, .SavePrefs { serial, dest_dir, organize_by_date, backup_dir, backup_scope, conflict_policy })
             }
+            .SaveAppearance { dark } => save_appearance(appearance_path(), dark)
             .CheckForUpdates => {
                 if updater is .Some(u) { u.check_now() }
             }
@@ -961,8 +966,9 @@ pub fn build_demo_snapshot(screen: str) -> AppState {
         backup_dir: "/Users/me/Backups/Blood Drain/Pixel 10 Pro"
         today: 20261229u64
     }
-    if screen == "home" || screen == "home-update" {
+    if screen == "home" || screen == "home-update" || screen == "home-settings" {
         state.conn = .NoDevice
+        if screen == "home-settings" { state.modal = .Settings }
         if screen == "home-update" { state.update = .Ready { version: "1.0.42" } }
         return state
     }
@@ -1100,6 +1106,10 @@ pub fn build_demo_snapshot(screen: str) -> AppState {
                 total_copy_bytes: 842000000u64
                 scanned_folders: 11u64
             })
+        }
+        "settings" => {
+            state.modal = .Settings
+            state.update = .Idle
         }
         "transfer" => {
             state.progress = snapshot

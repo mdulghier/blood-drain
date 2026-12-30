@@ -12,6 +12,20 @@ pub enum ConflictPolicy {
     Overwrite
 }
 
+/// The name it is stored under.
+pub fn ConflictPolicy.key(c: ConflictPolicy) -> str {
+    match c {
+        .Skip => "skip"
+        .Rename => "rename"
+        .Overwrite => "overwrite"
+    }
+}
+
+/// Anything unknown keeps both files, which loses nothing.
+pub fn ConflictPolicy.from_key(k: str) -> ConflictPolicy {
+    if k == "skip" { .Skip } else if k == "overwrite" { .Overwrite } else { .Rename }
+}
+
 /// Sanitizes an untrusted device-provided filename for safe macOS APFS writes.
 /// Strips path separators, NUL/control bytes, leading dots, and traversal segments (`..`).
 pub fn sanitize_filename(raw: str) -> str {

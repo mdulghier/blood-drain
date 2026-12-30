@@ -213,6 +213,7 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ToggleTheme => {
             s.dark = !s.dark
+            s.pending_actions.push(.SaveAppearance { dark: s.dark })
         }
         .ToggleInspector => {
             s.inspector_open = !s.inspector_open
@@ -401,12 +402,13 @@ priv fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.organize_by_date = !s.organize_by_date
             queue_save_prefs(mut s)
         }
-        .CycleConflictPolicy => {
-            s.conflict_policy = match s.conflict_policy {
-                .Rename => .Skip
-                .Skip => .Overwrite
-                .Overwrite => .Rename
-            }
+        .SetConflictPolicy { policy } => {
+            s.conflict_policy = policy
+            queue_save_prefs(mut s)
+        }
+        .OpenSettings => {
+            s.menu = .None
+            s.modal = .Settings
         }
         .OpenDrainModal => {
             if !(s.conn is .Connected { .. }) { return }
@@ -757,8 +759,9 @@ priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
                 s.reading = .None
                 s.menu = .None
                 close_preview(mut s)
-                // A Drain says what is left to copy. Anything else was about files that are gone.
-                if s.modal != .DrainReview { s.modal = .None }
+                // A Drain says what is left to copy, and settings are not about files. Anything else
+                // was about files that are gone.
+                if s.modal != .DrainReview && s.modal != .Settings { s.modal = .None }
             }
             s.conn = move state
         }
@@ -785,7 +788,7 @@ priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
             release_cached_thumbs(mut s)
             if !broke_off { s.receipt = .None }
             s.progress.active = false
-            if !broke_off || s.modal != .DrainReview { s.modal = .None }
+            if s.modal != .Settings && (!broke_off || s.modal != .DrainReview) { s.modal = .None }
             s.nav_chosen = false
             s.nav = .New
             s.search = ""
@@ -797,6 +800,7 @@ priv fn fold_event(mut s: AppState, move ev: WorkerEvent) {
                 s.organize_by_date = pf.organize_by_date
                 if !pf.backup_dir.is_empty() { s.backup_dir = pf.backup_dir }
                 s.backup_scope = transfer.SyncScope.from_key(pf.backup_scope)
+                s.conflict_policy = transfer.ConflictPolicy.from_key(pf.conflict_policy)
             }
             s.sync_plan = .None
             s.sync_scanning = false
@@ -1059,6 +1063,7 @@ priv fn queue_save_prefs(mut s: AppState) {
             organize_by_date: s.organize_by_date
             backup_dir: s.backup_dir.clone()
             backup_scope: s.backup_scope.key()
+            conflict_policy: s.conflict_policy.key()
         })
     }
 }

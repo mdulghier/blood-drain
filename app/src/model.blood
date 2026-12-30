@@ -122,6 +122,7 @@ pub enum Modal {
     None
     DrainReview
     BackupSync
+    Settings
     FreeSpaceConfirm
     NewFolder { pub storage_id: u32, pub parent: u32 }
     Rename { pub handle: u32, pub old_name: str }
@@ -177,7 +178,8 @@ pub enum Msg {
     RevealDestInFinder
     RevealPathInFinder { pub path: str }
     ToggleOrganizeByDate
-    CycleConflictPolicy
+    SetConflictPolicy { pub policy: transfer.ConflictPolicy }
+    OpenSettings
     // Command palette
     OpenPalette
     ClosePalette
@@ -394,7 +396,8 @@ pub enum AppAction {
     DeleteObjects { pub session_gen: u64, pub handles: Vec<u32> }
     FreeSpace { pub session_gen: u64, pub verified: Vec<transfer.VerifiedOrigin> }
     UpdateDemoFaults { pub disconnect_mid: bool, pub split_headers: bool, pub no_prop_list: bool }
-    SavePrefs { pub serial: str, pub dest_dir: str, pub organize_by_date: bool, pub backup_dir: str, pub backup_scope: str }
+    SavePrefs { pub serial: str, pub dest_dir: str, pub organize_by_date: bool, pub backup_dir: str, pub backup_scope: str, pub conflict_policy: str }
+    SaveAppearance { pub dark: bool }
     CheckForUpdates
 }
 

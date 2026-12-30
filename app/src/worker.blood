@@ -32,7 +32,7 @@ pub enum WorkerCmd {
     SetDemoFaults { pub disconnect_mid: bool, pub split_headers: bool, pub no_prop_list: bool }
     /// Wakes the worker for reads and thumbnails, which do not go through this queue.
     Poke
-    SavePrefs { pub serial: str, pub dest_dir: str, pub organize_by_date: bool, pub backup_dir: str, pub backup_scope: str }
+    SavePrefs { pub serial: str, pub dest_dir: str, pub organize_by_date: bool, pub backup_dir: str, pub backup_scope: str, pub conflict_policy: str }
     Shutdown
 }
 
@@ -739,13 +739,14 @@ priv fn process_worker_cmd(
             let _ = evt_tx.send(.ConnChanged { state: .NoDevice })
             true
         }
-        .SavePrefs { serial: pref_serial, dest_dir, organize_by_date, backup_dir, backup_scope } => {
+        .SavePrefs { serial: pref_serial, dest_dir, organize_by_date, backup_dir, backup_scope, conflict_policy } => {
             journal.set_pref(transfer.DevicePref {
                 device_serial: pref_serial
                 dest_dir
                 organize_by_date
                 backup_dir
                 backup_scope
+                conflict_policy
             })
             let _ = try { journal.save(journal_path)? } catch {
                 e => {

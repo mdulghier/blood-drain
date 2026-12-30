@@ -140,7 +140,7 @@ priv fn icon_size(name: str) -> Option<(f32, f32)> {
         "checkmark" | "square.grid.2x2" | "arrow.up.forward.square" => .Some((13.0, 13.0))
         "xmark" | "pencil" | "stop.fill" => .Some((12.0, 12.0))
         "camera.viewfinder" | "eject" | "magnifyingglass" => .Some((14.0, 14.0))
-        "arrow.down.circle" | "arrow.triangle.2.circlepath" | "arrow.triangle.2.circlepath.circle" | "info.circle" | "power" | "xmark.circle.fill" => .Some((15.0, 15.0))
+        "arrow.down.circle" | "arrow.triangle.2.circlepath" | "arrow.triangle.2.circlepath.circle" | "gearshape" | "info.circle" | "power" | "xmark.circle.fill" => .Some((15.0, 15.0))
         "sun.max" => .Some((16.0, 16.0))
         "photo" | "film" | "folder" | "folder.fill" | "sidebar.right" => .Some((16.0, 13.0))
         "folder.badge.plus" | "folder.badge.gearshape" => .Some((18.0, 14.0))
@@ -309,6 +309,29 @@ priv fn toggle(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Palette, 
         v.describe_label(label)
         v.describe_switch(on)
         v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+    }
+}
+
+/// One of a few, side by side. The one that holds does nothing when it is clicked again.
+priv fn choice(mut v: ui.View<Msg>, key: str, labels: [str], at: u64, each: f32, p: Palette, surface: ui.Color, pick: |u64| -> Msg) {
+    let track = p.tint(surface, 0.08)
+    let shell = v.style(ui.Style { bg: .Some(track), radius: 8.0, corners: .Squircle, pad: ui.Insets.all(2.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, style: shell }) { mut v =>
+        for i in 0..labels.len() {
+            let on = i == at
+            let plate = if !on { track } else if p.dark { p.tint(surface, 0.24) } else { p.raised }
+            let part = v.style(ui.Style {
+                bg: .Some(plate), hover_bg: .Some(if on { plate } else { p.tint(surface, 0.12) }), radius: 6.0, corners: .Squircle
+                shadow_blur: if on { 2.0 } else { 0.0 }, shadow_dy: if on { 1.0 } else { 0.0 }, shadow_alpha: if on { 0.18 } else { 0.0 }
+            })
+            v.row_ix(i, ui.Box { w: .Fixed { pt: each }, h: .Fill, align: .Center, justify: .Center, style: part }) { mut v =>
+                if !on { v.on_click(pick(i)) }
+                v.describe_label(labels[i])
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                let text = ink(mut v, 12.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on { p.text } else { p.text2 })
+                v.text("label", labels[i], text)
+            }
+        }
     }
 }
 

@@ -10,11 +10,15 @@ pub struct PaletteRow {
     pub icon: str
     pub caps: Vec<str> = []
     pub msg: Msg
+    /// Other words that find it. The title always counts for more.
+    pub keywords: str = ""
     /// Set when the row is a file, so it can show its thumbnail.
     pub handle: Option<u32> = .None
 }
 
 priv const FILE_MATCHES: u64 = 8u64
+/// Puts every match by keyword below every match by title.
+priv const KEYWORD_RANK: i64 = 1000000i64
 
 priv fn act(title: str, icon: str, caps: [str], msg: Msg) -> PaletteRow {
     let keys: Vec<str> = []
@@ -36,12 +40,19 @@ priv fn push_update_command(mut rows: Vec<PaletteRow>, s: AppState) {
     }
 }
 
+priv fn settings_command() -> PaletteRow {
+    let row = act("Settings…", "gearshape", ["⌘", ","], .OpenSettings)
+    row.keywords = "preferences options"
+    row
+}
+
 priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
     let rows: Vec<PaletteRow> = []
     let .Connected { model, is_demo, .. } = s.conn else {
         rows.push(act("Look for a phone", "arrow.clockwise", ["⌘", "R"], .ScanUsb))
         rows.push(act("Open the demo phone", "iphone", [], .ConnectDemo))
         rows.push(act(if s.dark { "Use light appearance" } else { "Use dark appearance" }, if s.dark { "sun.max" } else { "moon" }, ["⇧", "⌘", "L"], .ToggleTheme))
+        rows.push(settings_command())
         push_update_command(mut rows, s)
         rows.push(act("Quit Blood Drain", "power", ["⌘", "Q"], .Quit))
         return rows
@@ -57,7 +68,7 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
             rows.push(move copy)
         }
         if !s.drain_plan.items.is_empty() {
-            let drain = act("Drain ${plural(s.drain_plan.total_new(), "new file")}", "arrow.down.to.line", ["⌘", "D"], .OpenDrainModal)
+            let drain = act("Drain ${plural(s.drain_plan.total_new(), "file")}", "arrow.down.to.line", ["⌘", "D"], .OpenDrainModal)
             drain.detail = transfer.format_bytes(s.drain_plan.total_bytes)
             rows.push(move drain)
         }
@@ -80,10 +91,9 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
     if s.nav is .Storage { .. } {
         rows.push(act("New folder…", "folder.badge.plus", ["⇧", "⌘", "N"], .OpenNewFolderModal))
     }
-    rows.push(act("Show Mac folder in Finder", "folder", [], .RevealDestInFinder))
-    rows.push(act("Change Mac folder…", "folder.badge.gearshape", [], .PickDestFolder))
+    rows.push(act("Show drained files in Finder", "folder", [], .RevealDestInFinder))
     if !s.backup_dir.is_empty() { rows.push(act("Show backup in Finder", "folder", [], .RevealBackupInFinder)) }
-    rows.push(act("Change backup folder…", "folder.badge.gearshape", [], .PickBackupFolder))
+    rows.push(settings_command())
     push_update_command(mut rows, s)
 
     if s.nav is .Storage { .. } && s.crumbs.len() > 1u64 {
@@ -139,22 +149,25 @@ priv fn available_commands(s: AppState) -> Vec<PaletteRow> {
     rows.push(move quit)
 
     // Each one says what it changes to, and beside it what holds now.
-    let (taken, now) = match s.conflict_policy {
-        .Rename => ("When a name is taken, skip the file", "Now keeps both")
-        .Skip => ("When a name is taken, replace the file on the Mac", "Now skips")
-        .Overwrite => ("When a name is taken, keep both files", "Now replaces")
-    }
     let media = s.backup_scope == .MediaOnly
-    let settings: [PaletteRow; 3] = [
+    let settings: Vec<PaletteRow> = [
+        act("Change Drain folder…", "folder.badge.gearshape", [], .PickDestFolder),
+        act("Change backup folder…", "folder.badge.gearshape", [], .PickBackupFolder),
         act(if s.organize_by_date { "Drain into one folder" } else { "Drain into folders by month" }, "folder", [], .ToggleOrganizeByDate),
-        act(taken, "square.stack", [], .CycleConflictPolicy),
         act(if media { "Back up every folder" } else { "Back up photos and videos only" }, "arrow.triangle.2.circlepath", [], .SetBackupScope { scope: if media { .AllUserFolders } else { .MediaOnly } }),
     ]
+    settings[0].detail = short_mac_path(s.dest_dir)
+    settings[1].detail = short_mac_path(s.backup_dir)
+    let policies: [(str, transfer.ConflictPolicy); 3] = [("keep both files", .Rename), ("skip the file", .Skip), ("replace the file on the Mac", .Overwrite)]
     for i in 0..3u64 {
-        let row = settings[i].clone()
-        row.group = "Settings"
-        if i == 1u64 { row.detail = now.clone() }
-        rows.push(move row)
+        if s.conflict_policy == policies[i].1 { continue }
+        settings.push(act("When a name is taken, ${policies[i].0}", "square.stack", [], .SetConflictPolicy { policy: policies[i].1 }))
+    }
+    for row in move settings {
+        let one = row.clone()
+        one.group = "Settings"
+        one.keywords = "settings preferences"
+        rows.push(move one)
     }
     rows
 }
@@ -169,7 +182,9 @@ pub fn palette_rows(s: AppState) -> Vec<PaletteRow> {
     let scored: Vec<(i64, PaletteRow)> = []
     for row in move all {
         let hay: [u8] = row.title
+        let words: [u8] = row.keywords
         if matcher.score_only(needle, hay) is .Some(score) { scored.push((score, move row)) }
+        else if matcher.score_only(needle, words) is .Some(score) { scored.push((score - KEYWORD_RANK, move row)) }
     }
     scored.sort_by { a, b => b.0.cmp(a.0) }
     let rows: Vec<PaletteRow> = []

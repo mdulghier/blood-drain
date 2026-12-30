@@ -695,7 +695,7 @@ test "no transfer starts without a phone, so it is still looked for" {
 test "the palette offers every action, but only while it can do something" {
     let s = demo_state()
     s.selected.clear()
-    for msg in [Msg.SelectAll, .FocusSearch, .PickBackupFolder, .RevealBackupInFinder, .ToggleOrganizeByDate, .CycleConflictPolicy, .Quit, .SetSort { sort: .NameAsc }, .SetBackupScope { scope: .MediaOnly }] {
+    for msg in [Msg.SelectAll, .FocusSearch, .PickBackupFolder, .RevealBackupInFinder, .ToggleOrganizeByDate, .SetConflictPolicy { policy: .Skip }, .OpenSettings, .Quit, .SetSort { sort: .NameAsc }, .SetBackupScope { scope: .MediaOnly }] {
         assert offers(s, msg)
     }
     // Already so, or nothing to do it to.
@@ -751,7 +751,7 @@ priv fn icon_name(decl: ui.engine.Decl, node: u64) -> str {
 }
 
 test "icons sit on whole points, and interface icons in a box made for them" {
-    for screen in ["home", "charging", "busy", "grid", "list", "browse", "inspector", "menu", "sort", "device", "palette", "find", "drain", "drained", "backup", "receipt", "faults", "preview", "preview-video"] {
+    for screen in ["home", "charging", "busy", "grid", "list", "browse", "inspector", "menu", "sort", "device", "palette", "find", "drain", "drained", "backup", "settings", "home-settings", "receipt", "faults", "preview", "preview-video"] {
         let scene = open_scene(build_demo_snapshot(screen))
         let decl = scene.slab.v.decl
         for ic in decl.icons {
@@ -797,4 +797,62 @@ test "layout lint: menus and palette" { lint_screens(["menu", "sort", "device", 
 
 test "layout lint: preview" { lint_screens(["preview", "preview-video"]) }
 
-test "layout lint: sheets" { lint_screens(["drain", "draining", "drained", "backup", "delete", "rename", "faults"]) }
+test "layout lint: sheets" { lint_screens(["drain", "draining", "drained", "backup", "settings", "home-settings", "delete", "rename", "faults"]) }
+
+test "Command-comma opens the settings, with or without a phone, and Return closes them" {
+    for screen in ["list", "home"] {
+        let s = build_demo_snapshot(screen)
+        let scene = open_scene(s)
+        press(mut scene, mut s, .Char { ch: ',' }, ui.Mods { cmd: true })
+        assert s.modal == .Settings
+        press(mut scene, mut s, .Enter, ui.Mods {})
+        assert s.modal == .None
+    }
+}
+
+test "the settings stay open when a phone comes or goes" {
+    let s = demo_state()
+    let conn = s.conn.clone()
+    tell(mut s, .OpenSettings)
+    apply_worker_event(mut s, .ConnChanged { state: .NoDevice })
+    assert s.modal == .Settings
+    apply_worker_event(mut s, .DeviceLoaded { session_gen: 2u64, conn, storages: s.storages.clone(), catalog: s.catalog.clone(), root_items: [], pref: .None })
+    assert s.modal == .Settings
+}
+
+test "typing settings or preferences in the palette finds them" {
+    let s = demo_state()
+    tell(mut s, .OpenPalette)
+    for words in ["settings", "preferences"] {
+        tell(mut s, .PaletteQuery { query: words.clone() })
+        assert palette_rows(s)[0].msg == .OpenSettings
+        for msg in [Msg.PickDestFolder, .PickBackupFolder, .ToggleOrganizeByDate, .SetConflictPolicy { policy: .Overwrite }] { assert offers(s, msg) }
+    }
+}
+
+test "what to do about a taken name is remembered for each phone" {
+    let s = demo_state()
+    s.pending_actions.clear()
+    tell(mut s, .SetConflictPolicy { policy: .Skip })
+    let kept = ""
+    for i in 0..s.pending_actions.len() {
+        if s.pending_actions[i] is .SavePrefs { conflict_policy, .. } { kept = conflict_policy.clone() }
+    }
+    s.conflict_policy = .Rename
+    let pref = transfer.DevicePref { device_serial: "A", dest_dir: "/mac/a", conflict_policy: kept }
+    apply_worker_event(mut s, .DeviceLoaded { session_gen: 2u64, conn: s.conn.clone(), storages: s.storages.clone(), catalog: s.catalog.clone(), root_items: [], pref: .Some(pref) })
+    assert s.conflict_policy == .Skip
+    // Written before this was remembered.
+    let old = try { Option<transfer.DevicePref>.Some(std.json.decode<transfer.DevicePref>("{\"device_serial\":\"A\",\"dest_dir\":\"/mac/a\"}")?) } catch { _ => Option<transfer.DevicePref>.None }
+    assert old is .Some(o) && transfer.ConflictPolicy.from_key(o.conflict_policy) == .Rename
+}
+
+test "the appearance is remembered" {
+    provide { std.sys.MemFs } {
+        assert load_appearance("/mac/share/appearance")
+        save_appearance("/mac/share/appearance", false)
+        assert !load_appearance("/mac/share/appearance")
+        save_appearance("/mac/share/appearance", true)
+        assert load_appearance("/mac/share/appearance")
+    }
+}

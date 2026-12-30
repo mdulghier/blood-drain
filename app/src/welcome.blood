@@ -27,10 +27,11 @@ priv fn draw_welcome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         v.col("words", ui.Box { w: .Fixed { pt: w * 0.5 }, h: .Fill, justify: .Center, pad: ui.Insets { left: std.num.max<f32>(w * 0.085, 64.0), bottom: 18.0 } }) { mut v =>
             welcome_words(s, charging, busy, reading, p, mut v)
         }
-        if s.update is .Ready { version } {
-            v.col("update_at", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { top: 12.0, right: 14.0 } }) { mut v =>
+        v.row("corner", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { top: 12.0, right: 14.0 } }) { mut v =>
+            if s.update is .Ready { version } {
                 push_button(mut v, "update", "Restart to update to ${version}", "", [], .Quiet, p, p.base, .RestartToUpdate)
             }
+            push_button(mut v, "settings", "Settings", "", ["⌘", ","], .Ghost, p, p.base, .OpenSettings)
         }
         if s.receipt is .Some(_) {
             // A cable pulled mid-transfer lands here. Say what is already safe.
