@@ -1,8 +1,50 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.svg" width="112" height="112" alt="The Blood Drain icon: a phone filled with blood that runs out at the bottom">
 
 # Blood Drain
 
 A native macOS application for transferring files between a USB-connected Android device and a Mac — implemented in **100% pure Blood** (`v0.0.26`, zero custom C/Objective-C source files).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/library-dark.webp">
+  <img src="assets/screenshots/library-light.webp" alt="The photo grid of a connected phone, with two files selected and ready to copy to the Mac">
+</picture>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/connect-dark.webp">
+        <img src="assets/screenshots/connect-light.webp" alt="The start screen, with three steps for connecting a phone over USB">
+      </picture>
+      <br><b>Plug in</b><br>Connect the phone and Blood Drain carries on by itself.
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/drain-dark.webp">
+        <img src="assets/screenshots/drain-light.webp" alt="The Drain sheet at 58 percent, with transfer speed and time left">
+      </picture>
+      <br><b>Drain</b><br>The phone empties like a glass as files land on the Mac.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/receipt-dark.webp">
+        <img src="assets/screenshots/receipt-light.webp" alt="The receipt after a drain, with buttons to show the files in Finder or free up space">
+      </picture>
+      <br><b>Receipt</b><br>See what arrived, then free up space on the phone if you want to.
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/palette-dark.webp">
+        <img src="assets/screenshots/palette-light.webp" alt="The command palette, listing actions with their keyboard shortcuts">
+      </picture>
+      <br><b><kbd>⌘</kbd> <kbd>K</kbd> palette</b><br>Every action and every file, from the keyboard.
+    </td>
+  </tr>
+</table>
+
+<sub>Shown with the built-in demo phone.</sub>
 
 ## Highlights
 
@@ -22,7 +64,7 @@ A native macOS application for transferring files between a USB-connected Androi
 
 - [Blood](https://github.com/anomalyco/blood) `v0.0.26`
 - `libusb` (`brew install libusb`)
-- Xcode Command Line Tools 16.3+
+- Xcode Command Line Tools 16.3+, or Xcode 26+ to bundle the app with its icon
 
 ## Build & Run
 
