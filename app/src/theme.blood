@@ -1,6 +1,6 @@
 /// Color, type and the small controls every Blood Drain surface is built from.
 ///
-/// The interface is neutral. Ember is reserved for one meaning: something is moving, or is about
+/// The interface is neutral. Blood red is reserved for one meaning: something is moving, or is about
 /// to move, from the phone to the Mac.
 namespace blood_drain
 
@@ -49,16 +49,16 @@ pub fn palette(dark: bool) -> Palette {
             text: hex(0xF3F3F5u32)
             text2: hex(0xABABB4u32)
             text3: hex(0x84848Eu32)
-            accent: hex(0xD93A18u32)
-            accent_hover: hex(0xE74622u32)
-            accent_text: hex(0xFF7D58u32)
+            accent: hex(0xBE121Eu32)
+            accent_hover: hex(0xD01B28u32)
+            accent_text: hex(0xF4505Au32)
             on_accent: hex(0xFFFFFFu32)
             ok: hex(0x62D394u32)
             warn: hex(0xF3B653u32)
             danger: hex(0xFF8078u32)
             scrim: ui.Color.from_rgb(0x000000u32, 0.56)
-            liquid_top: hex(0xFF6E3Au32)
-            liquid_low: hex(0xA31D0Eu32)
+            liquid_top: hex(0xC9141Fu32)
+            liquid_low: hex(0x5C050Bu32)
             photo: hex(0x6FAEFFu32)
             video: hex(0xB295FFu32)
             shot: hex(0xF3B653u32)
@@ -76,16 +76,16 @@ pub fn palette(dark: bool) -> Palette {
             text: hex(0x18181Bu32)
             text2: hex(0x575760u32)
             text3: hex(0x686872u32)
-            accent: hex(0xD63A17u32)
-            accent_hover: hex(0xC43110u32)
-            accent_text: hex(0xC53210u32)
+            accent: hex(0xB3101Bu32)
+            accent_hover: hex(0x990B15u32)
+            accent_text: hex(0xAD0F1Au32)
             on_accent: hex(0xFFFFFFu32)
             ok: hex(0x197A4Bu32)
             warn: hex(0x8F5706u32)
             danger: hex(0xC02F1Fu32)
             scrim: ui.Color.from_rgb(0x101014u32, 0.26)
-            liquid_top: hex(0xFF7A47u32)
-            liquid_low: hex(0xC93512u32)
+            liquid_top: hex(0xCB1521u32)
+            liquid_low: hex(0x74070Eu32)
             photo: hex(0x2F7DD8u32)
             video: hex(0x7F58D2u32)
             shot: hex(0xC27A0Eu32)
@@ -227,7 +227,7 @@ priv fn keycaps(mut v: ui.View<Msg>, key: str, caps: [str], fg: ui.Color, surfac
 
 // Controls
 
-/// `Flow` moves files off the phone and is the only ember button. `Strong` is the default action
+/// `Flow` moves files off the phone and is the only blood red button. `Strong` is the default action
 /// everywhere else.
 @derive(Copy, Eq)
 pub enum Tone { Flow, Strong, Quiet, Ghost, Danger }
